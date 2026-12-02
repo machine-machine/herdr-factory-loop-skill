@@ -1,6 +1,6 @@
 ---
 name: herdr
-version: 3.0.0-alpha.2
+version: 3.0.0-alpha.7
 description: 'Orchestrate parallel AI coding agents with herdr, the terminal workspace manager (workspaces/tabs/panes) on this machine: spawn agents (claude/codex/cursor/etc.), dispatch work, watch lifecycle (idle/working/blocked), unblock approvals, fan out and converge herds; manage agent integrations. Triggers: herdr, "the fleet", orchestrate agents, spawn an agent, "what are my agents doing", panes/workspaces/worktrees, herdr integrations, or driving agents in herdr panes. Also triggers: chat-channel intents (Mattermost/Discord/Slack) needing parallel workers, report back on the same channel; the factory pipeline (triage, quick/standard/full track, gates G0–G5, EGM goldfish/blind review, spec-kit, /speckit.*, onboard the factory); meta-orchestration (meta-orchestrator, fleet-loop/fleet-control, multi-mission /goal portfolios); m2herd — the Claude main-orchestrator context fabric (.m2herd dir; the folder holds the context, the orchestrator holds pointers; refile/notes/areas, fleet-memory gists, RESUME.md).'
 ---
 
@@ -1226,6 +1226,21 @@ The icon carries the meaning, colour only reinforces it (`NO_COLOR`); lines are 
 an ellipsis and overflow says `+N more`. A herd dir without events is drawn the v1 way until
 `herd-recover` migrates it.
 
+**Parked questions.** A question the orchestrator cannot settle itself is parked, never left
+in the scrollback. Two files, the board counts both (line `? Dev n · Together n · Infra n · Expert team n`
+under the header, de: `Gemeinsam`/`Fachteam`; groups with 0 left out, no line when all are 0):
+- the **ask file** (`HERD_BOARD_ASK`, default `/workspace/.m2herd/beim-nutzer.json`) holds what
+  waits on the human in chat: `{"_zweck": "…", "offen": [{"id", "gruppe", "seit", "frage"}]}`.
+  Every entry counts as Dev (it waits on the human in front of the board). The orchestrator adds
+  an entry when it asks and deletes it when answered; the whole list is asked in one go when the
+  human says so (e.g. "ama"), recommendation first.
+- the **register** (`HERD_BOARD_REGISTER`, default `/workspace/decisions-questions.json`) holds
+  durable open questions; each `open_questions[]` entry carries `gruppe`: `dev` (the human
+  orchestrators), `gemeinsam` (shared), `infra` (repo/tooling/DevOps), `fachteam` (domain experts).
+  Answered → converted to a decision and deleted in the same edit.
+Groups, not people: the line never names a person. `HERD_BOARD_ASK_PREVIEW=1` also shows the
+first ask-file question. A missing or broken file counts 0.
+
 **Subagents on the board.** `hooks/herd-board-subagents.py` (PreToolUse, matcher `Agent|Task`)
 registers every main-thread subagent in `~/.cache/herd-board/<anchor>.agents/` and opens the board
 if it is not live; silent in a herd worker's pane. It never blocks the tool call.
@@ -1235,7 +1250,8 @@ if it is not live; silent in a herd worker's pane. It never blocks the tool call
 running pane needs no restart (`herdr pane move <p> --tab <t> --target-pane <q> --split down`);
 pane ids survive, and a move steals focus, so focus `$SELF` again.
 
-**Settings.** `HERD_BOARD_LANG=de|en`, `HERD_BOARD_ORG`, `HERD_BOARD_REPOS` (board);
+**Settings.** `HERD_BOARD_LANG=de|en`, `HERD_BOARD_ORG`, `HERD_BOARD_REPOS`, `HERD_BOARD_ASK`,
+`HERD_BOARD_REGISTER`, `HERD_BOARD_ASK_PREVIEW`, `HERD_BOARD_GV_LOOP` (board);
 `HERD_MAX_SLOTS` (6), `HERD_MIN_FREE_MB` (8000), `HERD_MAX_LOAD` (cores×2.5) in the environment or
 `<herd>/limits.env`; `HERD_ORCH_PANE` / `HERD_ORCH_NAME` (who gets woken and reported to);
 `HERD_SPAWN_TAB`, `HERD_SPAWN_UNSET_KEYS`, `HERD_SPAWN_ENV`, `HERD_SPAWN_CONTEXT=0` (no ctx
@@ -1249,6 +1265,36 @@ prints every move (herd dirs → `herden/`, old dispatch → `archives/dispatch/
 `archives/notes/`, the RESUME tail → `archives/<date>/`) and every script that still names an old
 path. `--apply` refuses while such readers exist (`--force-readers` overrides), keeps live herds
 in place, writes `archives/<date>/INDEX.md` and deletes nothing but `__pycache__`.
+
+#### 16.8 Prompt forge — followup vs intent
+
+The orchestrator is the intent coach, and coaching starts before dispatch: a raw sentence is a
+role adjective, an instance of a symptom and no way to grade the result. `m2herd prompt` turns it
+into a method, an invariant, a stretch target and an external verifier (five rules, sourced from
+Anthropic's own prompting practice, in `docs/prompt-forge.md`).
+
+The load-bearing distinction is **followup information vs prompt with an intent**. A fact
+(`die datei liegt in src/perf.ts`, a version, a measurement) is CONTEXT — filed verbatim under
+`## Context`, never reworded, never promoted to a task. An instruction is an INTENT — filed
+under `## Intents`, decomposed under the four interview questions, given a verifier. A
+**constraint** (`darf nicht über 4 MB`) is a boundary, a **correction** (`nein, stattdessen …`)
+strikes the intent it replaces. Confusing the two burns a worker on work that already exists, or
+buries a task in a context blob with no acceptance criteria.
+
+```bash
+m2herd prompt new "mach die app schneller"      # file + four-question interview
+m2herd prompt add "<text>" [--as context|intent|constraint|correction]
+m2herd prompt classify "<text>"                 # kind<TAB>basis, deterministic
+m2herd prompt audit                             # exit 1 until the prompt is gradeable
+```
+
+`audit` is the external check applied to the optimiser itself — the same rule it demands of
+prompts. It fails on a missing verifier, role adjectives without a method, "so schnell wie
+möglich" without a number, and an empty `## Done when`. Every routing decision lands in
+`.m2herd/prompt/ledger.jsonl`, so a misroute is auditable rather than invisible; `--as` is the
+override. The `m2herd-prompt-intent.sh` UserPromptSubmit hook classifies each turn while a
+prompt is under construction and states the branch, so the agent does not decide by mood — it is
+silent outside `.m2herd/` repos, on slash commands and on chatter under four words.
 
 ### 17. evolve — the factory learns
 
@@ -1421,6 +1467,7 @@ herdr pane release-agent <pane_id> --source custom:mytool --agent mytool   # rel
 | Dispatch nudge (hooks) | `./scripts/install.sh` wires `hooks/herdr-dispatch-nudge.sh` into Claude's `UserPromptSubmit` + Hermes's `pre_llm_call` — a per-turn reminder to consider herding, never an auto-spawn (§14) |
 | m2herd context fabric | `m2herd boot\|note\|refile\|resume\|sync --check\|archive\|gist --push\|next\|dashboard` over the repo's `.m2herd/`; `m2herd-up up\|dispatch\|collect\|down` for the 1-orchestrator + 1-machineroom workspace (machineroom pane runs `m2herd dashboard --watch`) — folder holds the context, orchestrator holds pointers, `next` is the machine's own next move, the dashboard is read-only (§16) |
 | m2herd settings | `m2herd config list\|get\|set` over `.m2herd/settings.json` (defaults + validation); `,` in `m2herd-tui` opens the settings editor — config file only, never state (§16.6) |
+| Prompt forge | `m2herd prompt new\|add\|classify\|audit` — raw sentence → four-question interview; a followup fact goes to `## Context` verbatim, an intent to `## Intents` with a verifier, a correction strikes the intent it replaces; `audit` exits 1 until gradeable (§16.8, `docs/prompt-forge.md`) |
 | Tear down / retry a worker | `m2herd-up down --slice S [--force]` (pane + worktree + merged branch, idempotent), then re-dispatch; `--all` sweeps every worker (§16.3) |
 | Herd view | `herd-spawn <herd-dir> <slice> <worktree>` puts the worker TUI in tab `herd`; `herd-board` in the right third of the orchestrator tab shows workers + subagents + ready-to-merge PRs; the PreToolUse hook adds every Agent/Task subagent to it (§16.7) |
 | Factory learns | `m2herd evolve analyze` → `proposals` → `show <id>` → `apply <id> [--ack-repo]`\|`reject <id>`; accepted lessons land in `.m2herd/evolver/LESSONS.md` and auto-annotate every dispatch pointer (§17) |
