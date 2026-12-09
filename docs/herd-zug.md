@@ -18,10 +18,11 @@ zwei Suiten statt acht.
 ## Was ein Zug tut
 
 1. **Sammeln.** Mitfahren dürfen Slices, die in der Slice-Liste stehen (dort stehen nur Slices mit Merge-Wort;
-   `#` am Zeilenanfang = auskommentiert) und `review_ok` sind. Ihre Partner aus `together_with` fahren mit; ein
-   Paket fährt ganz oder gar nicht. Nicht mit fahren, mit Grund im Log:
+   `#` am Zeilenanfang = auskommentiert) und `review_ok` sind. Ein Paket aus `together_with` fährt ganz oder gar
+   nicht, und nur, wenn jeder Partner selbst auf der Liste steht: Gemergt wird nie etwas ohne eigenes Merge-Wort.
+   Nicht mit fahren, mit Grund im Log:
    - PR-Kopf seit dem Review geändert oder PR nicht offen: volles Review nötig;
-   - ein Partner ist nicht `review_ok`;
+   - ein Partner ist nicht `review_ok` oder steht nicht auf der Liste;
    - `stacked_on` auf etwas, das weder gemergt ist noch mitfährt;
    - kein Prüfrezept für ein Repo des Pakets;
    - `<slice>.merge-order` weicht von der des Zugs ab: fährt im nächsten Zug.
@@ -90,7 +91,7 @@ Vorlage mit den Rezepten für gst-gen-api, gst-gen-ui und artenschutz-ingest:
 | `repos.<name>.copy` / `write` | Dateien aus `src` kopieren / mit festem Inhalt schreiben |
 | `repos.<name>.deps` | `files` (Fingerabdruck) + `run` |
 | `repos.<name>.prepare` | nach jedem Checkout |
-| `repos.<name>.checks[]` | `name`, `run`, optional `kind: "pytest"` (rot = `FAILED`-Zeilen; ohne `N passed/failed` gilt der Lauf als nicht gelaufen → Stopp), `retry` mit `{tests}`, `slot` |
+| `repos.<name>.checks[]` | `name`, `run`, optional `kind: "pytest"` (rot = `FAILED`- und `ERROR`-Zeilen, daher `-rfE`; ein Exit außer 0/1 ist zusätzlich ein eigener roter Punkt; ohne `N passed/failed/error` gilt der Lauf als nicht gelaufen → Stopp), `retry` mit `{tests}`, `slot` |
 
 Platzhalter in Befehlen: `{src}`, `{tmp}`, `{parallel}`, `{tests}`. Wörtliche geschweifte Klammern werden
 verdoppelt (`{{` `}}`).
@@ -110,7 +111,9 @@ Herde (`<herd>/herd-zug.lock`); `herd-merge` hat seine eigene Sperre.
 Zum Lesen: `<herd>/herd-zug.log` (eine Zeile je Schritt), `<herd>/herd-zug.detail.log` (Ausgaben der
 Prüfläufe, je Runde neu) und `<herd>/herd-zug.state.json` (was gerade läuft, wer nicht mitfährt).
 
-Exit: 0 gemergt oder nichts zu tun · 1 Stopp (Grund im Log) · 2 Aufruf falsch · 3 halt/Zeitende (ohne `--loop`).
+Exit: 0 gemergt oder nichts zu tun · 1 Stopp (Grund im Log) · 2 Aufruf falsch · 3 halt/Zeitende, auch in der
+Schleife. Halt-Datei und Zeitende werden auch direkt vor dem Schreiben der review_ok und vor `herd-merge` geprüft:
+Eine Runde, die vor dem Ende begann, mergt danach nichts mehr.
 
 ## Umstellen von merge-plan30h (herde-aga-r3)
 

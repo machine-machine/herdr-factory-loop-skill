@@ -12,8 +12,9 @@ zusammen. Ohne neue rote Tests bekommen alle Slices ein frisches review_ok (prs,
 geprüften main, werden über `together_with` ein Paket, und ein einziger `herd-merge`-Lauf mergt sie.
 
 Mitfahren darf, wer in der Slice-Liste steht (dort stehen nur Slices mit Merge-Wort; `#` = auskommentiert) und
-`review_ok` ist; dazu kommen die Partner seines Pakets (`together_with`, Einheit des Zugs). Nicht mit fahren:
-PR-Kopf geändert oder PR nicht offen (volles Review nötig), Partner nicht review_ok, `stacked_on` auf etwas
+`review_ok` ist; ein Paket (`together_with`) fährt nur, wenn alle seine Partner das auch tun. Nicht mit fahren:
+PR-Kopf geändert oder PR nicht offen (volles Review nötig), Partner nicht review_ok oder nicht auf der Liste,
+`stacked_on` auf etwas
 Ungemergtes außerhalb des Zugs, kein Prüfrezept für ein Repo, abweichende `<slice>.merge-order`.
 
 Bei neuem Rot halbiert der Zug (Bisektion) und findet die schuldige Einheit: sie geht auf `review_befund`
@@ -32,7 +33,8 @@ seriell.
 
 Konfiguration (JSON, Vorgabe <herd>/zug.json): siehe docs/herd-zug.md. Log: <herd>/herd-zug.log (Zeilen) und
 <herd>/herd-zug.detail.log (Ausgaben der Prüfläufe, je Runde neu). Zustand: <herd>/herd-zug.state.json.
-Exit: 0 Zug gemergt oder nichts zu tun · 1 Stopp (Grund im Log) · 2 Aufruf falsch · 3 halt/Zeit vorbei.
+Exit: 0 Zug gemergt oder nichts zu tun · 1 Stopp (Grund im Log) · 2 Aufruf falsch · 3 halt/Zeit vorbei (auch
+in der Schleife).
 """
 import argparse
 import datetime
@@ -278,6 +280,15 @@ class Bench:
             os.makedirs(os.path.dirname(self.wt), exist_ok=True)
             git(["-C", self.src, "worktree", "add", "-q", "--detach", self.wt, f"refs/remotes/origin/{hm.MAIN}"])
             self.zug.say(f"   {self.repo}: fester Arbeitsbaum angelegt ({self.wt})")
+            return
+        # checkout -f und clean -fdx dürfen nur im eigenen Worktree laufen, nie in einem umgebenden Repo
+        top = git(["-C", self.wt, "rev-parse", "--show-toplevel"], check=False).stdout.strip()
+        common = git(["-C", self.wt, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                     check=False).stdout.strip()
+        want = git(["-C", self.src, "rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.strip()
+        if not top or os.path.realpath(top) != os.path.realpath(self.wt) or \
+                os.path.realpath(common) != os.path.realpath(want):
+            raise Stop(f"{self.wt} ist kein Worktree von {self.src} — nicht angefasst; Ordner prüfen und entfernen")
 
     def checkout(self, heads):
         """main + heads (in dieser Reihenfolge, --no-ff). Rückgabe: (Baum, None) oder (None, Kopf mit Konflikt)."""
@@ -369,10 +380,15 @@ class Bench:
                 rc, out = self.sh(chk["run"], parallel=par)
             self.drop_tmp()
             if chk.get("kind") == "pytest":
-                if not re.search(r"\d+ (passed|failed)", out):
+                if not re.search(r"\d+ (passed|failed|errors?)\b", out):
                     raise Stop(f"{self.repo}: {chk['name']} lief nicht (keine Abschlusszeile) — Setup prüfen, "
                                f"{self.zug.detail}")
-                reds |= {f"{m}" for m in re.findall(r"^FAILED (\S+)", out, re.M)}
+                # ERROR zählt mit (Fixture-/Sammelfehler, „1 passed, 1 error“). Ein Exit außer 0/1 (Abbruch,
+                # interner Fehler) ist immer ein eigener roter Punkt: rote Tests, die schon auf main rot sind,
+                # dürfen ihn nicht verdecken
+                reds |= set(re.findall(r"^(?:FAILED|ERROR) (\S+)", out, re.M))
+                if rc not in (0, 1):
+                    reds.add(f"{chk['name']}: Exit {rc}")
             elif rc:
                 reds.add(chk["name"])
         return reds
@@ -392,7 +408,7 @@ class Bench:
         if rc == 0:
             return set(items) - tests
         # nur ein Lauf mit Exit 0 spricht frei — ohne lesbare FAILED-Zeilen („no tests ran“) bleibt alles rot
-        again = {re.sub(r"\[.*$", "", a) for a in re.findall(r"^FAILED (\S+)", out, re.M)}
+        again = {re.sub(r"\[.*$", "", a) for a in re.findall(r"^(?:FAILED|ERROR) (\S+)", out, re.M)}
         if not again:
             return set(items)
         return (set(items) - tests) | {t for t in tests if re.sub(r"\[.*$", "", t) in again}
@@ -562,6 +578,8 @@ def collect(zug, names):
         seen.update(pkg)
         why = [f"Partner {p} ist {(st.get(p) or {}).get('phase')}" for p in pkg
                if (st.get(p) or {}).get("phase") != "review_ok"]
+        # gemergt wird nur, was selbst ein Merge-Wort hat (in der Liste steht), auch als Partner
+        why += [f"Partner {p} steht nicht auf der Liste" for p in pkg if p not in names]
         heads = []
         for p in pkg:
             if why:
@@ -780,6 +798,8 @@ def one_round(zug, names, attempted=None):
     if zug.check_only:
         zug.say(f"nur geprüft: sauber {', '.join(slices)} (nichts geschrieben)")
         return 0
+    # eine vor dem Zeitende oder der Halt-Datei begonnene Prüfung schreibt und mergt danach nichts mehr
+    zug.check_halt()
     st = he.state(zug.herd)
     for u in ok:
         for s in u.slices:
@@ -789,6 +809,7 @@ def one_round(zug, names, attempted=None):
             herd_phase(zug, s, "review_ok", f"Merge-Zug {run_id}: zusammen mit {len(slices) - 1} weiteren geprüft, "
                        "keine neuen roten Tests", prs=[h.field for h in mine], main=mains_f, run_id=run_id,
                        lows=(st.get(s) or {}).get("lows") or [])
+    zug.check_halt()
     set_train_headers(zug.herd, slices, run_id)
     order = next((u.order for u in ok if u.order), "")
     env = dict(os.environ)
@@ -904,7 +925,7 @@ def main():
     except Halt as e:
         zug.say(f"Ende ({e})")
         zug.state(doing=f"Ende ({e})")
-        return 3 if not a.loop else 0
+        return 3
 
 
 if __name__ == "__main__":

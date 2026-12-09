@@ -27,8 +27,8 @@
           "name": "pytest",
           "kind": "pytest",
           "slot": true,
-          "run": "USERS_FILE=./configs/users.yaml .venv/bin/python -m pytest -q -p no:cacheprovider -rf {parallel} --basetemp={tmp}/basetemp",
-          "retry": "USERS_FILE=./configs/users.yaml .venv/bin/python -m pytest -q -p no:cacheprovider -rf --basetemp={tmp}/basetemp {tests}"
+          "run": "USERS_FILE=./configs/users.yaml .venv/bin/python -m pytest -q -p no:cacheprovider -rfE {parallel} --basetemp={tmp}/basetemp",
+          "retry": "USERS_FILE=./configs/users.yaml .venv/bin/python -m pytest -q -p no:cacheprovider -rfE --basetemp={tmp}/basetemp {tests}"
         }
       ]
     },
@@ -52,8 +52,8 @@
           "name": "pytest",
           "kind": "pytest",
           "slot": true,
-          "run": ".venv/bin/python -m pytest -q -p no:cacheprovider -m 'not live' -rf --basetemp={tmp}/basetemp",
-          "retry": ".venv/bin/python -m pytest -q -p no:cacheprovider -m 'not live' -rf --basetemp={tmp}/basetemp {tests}"
+          "run": ".venv/bin/python -m pytest -q -p no:cacheprovider -m 'not live' -rfE --basetemp={tmp}/basetemp",
+          "retry": ".venv/bin/python -m pytest -q -p no:cacheprovider -m 'not live' -rfE --basetemp={tmp}/basetemp {tests}"
         }
       ]
     }

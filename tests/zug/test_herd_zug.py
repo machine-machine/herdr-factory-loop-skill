@@ -26,15 +26,18 @@ touch "$TMPDIR/spur"
 if [ -n "$ZUG_HOOK" ] && [ -f "$ZUG_HOOK" ]; then bash "$ZUG_HOOK"; rm -f "$ZUG_HOOK"; fi
 if [ "$1" = --retry ]; then shift; files=""; for t in "$@"; do files="$files ${t%%::*}"; done
 else files=$(ls tests/*.t); fi
-fail=0; pass=0
+fail=0; pass=0; err=0; code=0
 for f in $files; do
-  if grep -q rot "$f"; then echo "FAILED $f::test - boom"; fail=$((fail+1))
+  if grep -q abbruch "$f"; then code=3; pass=$((pass+1))
+  elif grep -q fehler "$f"; then echo "ERROR $f::test - fixture"; err=$((err+1))
+  elif grep -q rot "$f"; then echo "FAILED $f::test - boom"; fail=$((fail+1))
   elif grep -q wackel "$f" && [ ! -e "$ZUG_STATE/$(basename "$f")" ]; then
     touch "$ZUG_STATE/$(basename "$f")"; echo "FAILED $f::test - wackel"; fail=$((fail+1))
   else pass=$((pass+1)); fi
 done
-echo "$pass passed, $fail failed"
-[ $fail -eq 0 ]
+echo "$pass passed, $fail failed, $err error"
+[ $code -ne 0 ] && exit $code
+[ $fail -eq 0 ] && [ $err -eq 0 ]
 """
 LINT_SH = r"""echo "lint" >> "$ZUG_UILOG"
 ! grep -rq LINTERR --include='*.tsx' .
@@ -210,6 +213,48 @@ class Zug(Base):
         self.assertTrue(any(r.startswith("lauf --retry tests/w.t::test") for r in self.runs()), self.runs())
 
 
+    def test_halt_after_the_check_writes_and_merges_nothing(self):
+        # Review MED-1: eine vor dem Halt begonnene Prüfung darf danach weder review_ok schreiben noch mergen
+        tree = self.w.sh(self.w.tmp, "git", "-C", os.path.join(self.w.tmp, "acme-api.git"), "rev-parse", "main^{tree}")
+        os.makedirs(os.path.join(self.w.tmp, "cache", "acme-api"))
+        with open(os.path.join(self.w.tmp, "cache", "acme-api", f"{tree}.rot"), "w") as f:
+            f.write("tests/alt.t::test\n")  # main aus dem Cache: der einzige Lauf ist der gemeinsame
+        with open(self.hook, "w") as f:
+            f.write(f"touch {os.path.join(self.w.herd, 'herd-zug.halt')}\n")
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 3, out + err)
+        self.assertEqual(len(self.runs()), 1, self.runs())
+        self.assertEqual(self.phase("a"), "review_ok")
+        self.assertFalse([e for e in he.read(self.w.herd) if str(e.get("run_id", "")).startswith("zug-")])
+        self.assertNotIn("together_with", he.task_header(self.w.herd, "a"))
+        self.assertEqual(self.w.calls(["pr", "merge"]), [])
+
+    def test_partner_not_on_the_list_keeps_the_package_out(self):
+        # Review MED-2: nie etwas mergen, das selbst kein Merge-Wort hat
+        self.mk("b", {"acme-api": {"tests/b.t": "ok\n"}}, header={"together_with": "d"})
+        self.mk("d", {"acme-ui": {"d.tsx": "d\n"}}, listed=False)
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("b"), "review_ok")
+        self.assertEqual(self.phase("d"), "review_ok")
+        self.assertIn("Partner d steht nicht auf der Liste", self.log())
+        self.assertEqual(self.w.calls(["pr", "merge"]), [])
+
+    def test_pytest_error_and_abnormal_exit_are_red(self):
+        # Review MED-3: Fixture-Fehler (ERROR) und ein Abbruch (Exit 3) gelten nie als grün
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        self.mk("e", {"acme-api": {"tests/e.t": "fehler\n"}})
+        self.mk("x", {"acme-api": {"tests/x.t": "abbruch\n"}})
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("a"), "merged")
+        self.assertEqual(self.phase("e"), "review_befund")
+        self.assertIn("tests/e.t::test", he.last(self.w.herd, "e")["note"])
+        self.assertEqual(self.phase("x"), "review_befund")
+        self.assertIn("pytest: Exit 3", he.last(self.w.herd, "x")["note"])
+
+
 class Arbeitsbaum(Base):
     def test_fixed_tree_kept_deps_only_on_change_tmp_removed(self):
         self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
@@ -232,6 +277,20 @@ class Arbeitsbaum(Base):
         rc, out, err = self.zug()
         self.assertEqual(self.phase("c"), "merged", out + err)
         self.assertEqual(len(self.runs(self.depslog)), 2)
+
+    def test_fixed_tree_must_be_our_worktree(self):
+        # Review LOW-2: ein Ordner _zug ohne eigenen Git-Bezug liegt hier in einem fremden Repo — nie dort aufräumen
+        other = os.path.join(self.w.tmp, "fremd")
+        self.w.sh(self.w.tmp, "git", "init", "-q", other)
+        os.makedirs(os.path.join(other, "acme-api", "_zug"))
+        with open(os.path.join(other, "wichtig.txt"), "w") as f:
+            f.write("bleibt\n")
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        rc, out, err = self.zug(cfg={"worktree_root": other})
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("kein Worktree von", self.log())
+        self.assertTrue(os.path.exists(os.path.join(other, "wichtig.txt")))
+        self.assertEqual(self.phase("a"), "review_ok")
 
     def test_low_disk_cleans_up_then_waits(self):
         self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
@@ -299,7 +358,7 @@ class Schleife(Base):
         halt = os.path.join(self.w.herd, "herd-zug.halt")
         self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
         rc, out, err = self.zug("--loop", "--pause", "0.2", cfg={"after_merge": f"touch {halt}"})
-        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(rc, 3, out + err)
         self.assertEqual(self.phase("a"), "merged")
         self.assertIn("Ende (halt-Datei)", self.log())
 
@@ -309,7 +368,7 @@ class Schleife(Base):
         # genug Zeit für die erste Runde auch auf einer ausgelasteten Maschine, danach nur noch Leerlaufrunden
         until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 20))
         rc, out, err = self.zug("--loop", "--pause", "0.3", "--until", until, cfg={"stop_pause_s": 0.3})
-        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(rc, 3, out + err)
         self.assertEqual(self.log().count("Zug zug-"), 1, self.log())
         self.assertIn("herd-merge Exit 1", self.log())
         self.assertEqual(self.log().count("kein Slice wartet auf den Zug"), 1, self.log())
@@ -321,14 +380,14 @@ class Schleife(Base):
             f.write("n\n")
         until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3))
         rc, out, err = self.zug("--loop", "--pause", "0.2", "--until", until)
-        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(rc, 3, out + err)
         self.assertEqual(self.log().count("nicht im Zug: n — ist working"), 1, self.log())
         self.assertEqual(self.log().count("kein Slice wartet auf den Zug"), 1, self.log())
 
     def test_loop_ends_at_until(self):
         self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
         rc, out, err = self.zug("--loop", "--until", "2000-01-01T00:00:00Z")
-        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(rc, 3, out + err)
         self.assertIn("Ende (Zeitende)", self.log())
         self.assertEqual(self.phase("a"), "review_ok")
 
