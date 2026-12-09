@@ -87,6 +87,7 @@ test-herd:
 	bash tests/board/test-herd-board.sh
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/spawnwatch/test_spawnwatch.py
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/mergectx/test_herd_merge.py
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/zug/test_herd_zug.py
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/mergectx/test_herd_context.py
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/docs/test_rules_templates.py
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/docs/test_m2herd_migrate_mirror.py

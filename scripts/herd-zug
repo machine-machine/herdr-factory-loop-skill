@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""herd-zug — Merge-Zug: alle mergefertigen Slices zusammen nachprüfen und als ein Paket mergen.
+
+  herd-zug <herd> --slices <datei> [slice …] --go "<Wortlaut>" [--config <zug.json>]
+  herd-zug <herd> --slices <datei> --dry-run        # nur der Plan: wer fährt mit, wer nicht, warum
+  herd-zug <herd> --slices <datei> --check-only     # prüft, schreibt aber keine Phase und mergt nicht
+  herd-zug <herd> --slices <datei> --go "…" --loop [--until 2026-12-10T22:00:00Z] [--halt <datei>]
+
+Statt je Slice einer Nachprüfung (frischer Worktree, volle Suite auf main, volle Suite mit PR, herd-merge —
+etwa 30 min je Slice, streng nacheinander) prüft der Zug je Repo einmal main und einmal main + alle PR-Köpfe
+zusammen. Ohne neue rote Tests bekommen alle Slices ein frisches review_ok (prs, main, run_id, lows) mit dem
+geprüften main, werden über `together_with` ein Paket, und ein einziger `herd-merge`-Lauf mergt sie.
+
+Mitfahren darf, wer in der Slice-Liste steht (dort stehen nur Slices mit Merge-Wort; `#` = auskommentiert) und
+`review_ok` ist; dazu kommen die Partner seines Pakets (`together_with`, Einheit des Zugs). Nicht mit fahren:
+PR-Kopf geändert oder PR nicht offen (volles Review nötig), Partner nicht review_ok, `stacked_on` auf etwas
+Ungemergtes außerhalb des Zugs, kein Prüfrezept für ein Repo, abweichende `<slice>.merge-order`.
+
+Bei neuem Rot halbiert der Zug (Bisektion) und findet die schuldige Einheit: sie geht auf `review_befund`
+(mit Befunddatei), der Rest fährt weiter. Konflikt eines PR-Kopfs mit main allein = Befund; Konflikt nur mit
+anderen PRs des Zugs = zurückgestellt bis zum nächsten Zug (bleibt review_ok). Ändert sich main während der
+Prüfung (09.12.: #600 landete mitten im Zug, herd-merge lehnte alles ab), prüft der Zug neu, statt ein
+veraltetes review_ok zu schreiben.
+
+Je Repo gibt es einen festen Arbeitsbaum `<worktree_root>/<repo>/_zug` mit behaltenem venv/node_modules
+(`keep`): nur Checkout + `prepare`; `deps` läuft nur, wenn sich die Abhängigkeitsdateien geändert haben.
+Temp-Ordner der Prüfläufe (TMPDIR, `{tmp}`) liegen neben dem Baum und werden nach jedem Lauf gelöscht. Vor dem
+Lauf wird die Platte geprüft: unter `min_free_gb` erst aufräumen, dann warten. Das Ergebnis eines main-Laufs
+wird je Baum gemerkt (`cache_dir/<repo>/<tree>.rot`, dasselbe Format wie reprobe.sh) — für jedes Repo, auch UI.
+`{parallel}` wird erst nach dem Testplatz bestimmt: `-n 6` bei genug freiem Speicher, sonst `-n 3`, darunter
+seriell.
+
+Konfiguration (JSON, Vorgabe <herd>/zug.json): siehe docs/herd-zug.md. Log: <herd>/herd-zug.log (Zeilen) und
+<herd>/herd-zug.detail.log (Ausgaben der Prüfläufe, je Runde neu). Zustand: <herd>/herd-zug.state.json.
+Exit: 0 Zug gemergt oder nichts zu tun · 1 Stopp (Grund im Log) · 2 Aufruf falsch · 3 halt/Zeit vorbei.
+"""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import herd_events as he  # noqa: E402
+
+
+def _load(name, filename):
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, filename))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+hm = _load("herd_merge", "herd-merge")
+Stop = hm.Stop
+
+MARK = "# zug"           # Kennung der together_with-Zeilen, die der Zug selbst schreibt
+DEFAULTS = {
+    "worktree_root": "~/.herdr/worktrees",
+    "cache_dir": "~/.m2herd/state/reprobe-cache",
+    "min_free_gb": 8,
+    "disk_cleanup": [],
+    "disk_poll_s": 60,
+    "parallel": {"high_mb": 12000, "high": 6, "low": 3, "serial_below_mb": 5000},
+    "slot": None,
+    "after_merge": None,
+    "main_moved_retries": 2,
+    "stop_pause_s": 600,
+    "repos": {},
+}
+
+
+class Halt(Exception):
+    """halt-Datei oder Zeitende: sauber aufhören, nichts halb schreiben."""
+
+
+# ------------------------------------------------------------------------------------------ Umgebung
+
+class Zug:
+    def __init__(self, herd, cfg, go, halt_file, until, dry=False, check_only=False):
+        self.herd, self.cfg, self.go = herd, cfg, go
+        self.halt_file, self.until = halt_file, until
+        self.dry, self.check_only = dry, check_only
+        self.log = os.path.join(herd, "herd-zug.log")
+        self.detail = os.path.join(herd, "herd-zug.detail.log")
+        self.benches = {}
+        self.told = {}           # Schleife: Hinweis je Schlüssel nur, wenn er sich geändert hat
+
+    def tell(self, key, msg):
+        if self.told.get(key) != msg:
+            self.told[key] = msg
+            self.say(msg)
+
+    def say(self, msg):
+        line = f"{datetime.datetime.now(datetime.timezone.utc).strftime('%H:%MZ')} {msg}"
+        print(line, flush=True)
+        with open(self.log, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def raw(self, text):
+        with open(self.detail, "a", encoding="utf-8") as f:
+            f.write(text if text.endswith("\n") else text + "\n")
+
+    def state(self, **kv):
+        path = os.path.join(self.herd, "herd-zug.state.json")
+        kv["ts"] = he.now()
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(kv, f, ensure_ascii=False, indent=1)
+        os.replace(path + ".tmp", path)
+
+    def halted(self):
+        if self.halt_file and os.path.exists(self.halt_file):
+            return "halt-Datei"
+        if self.until and time.time() >= self.until:
+            return "Zeitende"
+        return None
+
+    def check_halt(self):
+        why = self.halted()
+        if why:
+            raise Halt(why)
+
+    def wait(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.check_halt()
+            time.sleep(min(5, max(end - time.time(), 0)))
+
+    # -------------------------------------------------------------------- Platte, Speicher, Testplatz
+
+    def disk_ok(self):
+        root = os.path.expanduser(self.cfg["worktree_root"])
+        os.makedirs(root, exist_ok=True)
+        need = float(self.cfg["min_free_gb"]) * 1024 ** 3
+        free = shutil.disk_usage(root).free
+        if free >= need:
+            return
+        self.say(f"Platte: {free / 1024 ** 3:.1f} GB frei, gebraucht {self.cfg['min_free_gb']} GB — räume auf")
+        for repo in self.cfg["repos"]:
+            shutil.rmtree(os.path.join(os.path.expanduser(self.cfg["worktree_root"]), repo, "_zug.tmp"),
+                          ignore_errors=True)
+        for cmd in self.cfg["disk_cleanup"] or []:
+            p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+            self.raw(f"$ {cmd}\n{p.stdout}{p.stderr}")
+        warned = 0.0
+        while shutil.disk_usage(root).free < need:
+            if time.time() - warned > 600:
+                self.say(f"Platte: {shutil.disk_usage(root).free / 1024 ** 3:.1f} GB frei — warte")
+                warned = time.time()
+            self.wait(float(self.cfg["disk_poll_s"]))
+        self.say(f"Platte: {shutil.disk_usage(root).free / 1024 ** 3:.1f} GB frei, weiter")
+
+    def parallel(self):
+        p = self.cfg["parallel"]
+        frei = mem_available_mb()
+        if frei >= p["high_mb"]:
+            return f"-n {p['high']}", frei
+        if frei >= p["serial_below_mb"]:
+            return f"-n {p['low']}", frei
+        return "", frei
+
+    def slot(self):
+        """Ein Platz der Test-Sperre (dieselben Dateien wie suite-slot.sh: suite.lock, suite.lock.<n>)."""
+        return Slot(self, self.cfg.get("slot"))
+
+
+def mem_available_mb():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 0
+
+
+def read_env(path):
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"^\s*([A-Z_][A-Z0-9_]*)=(\S*)", line)
+                if m:
+                    out[m.group(1)] = m.group(2)  # spätere Zeilen gewinnen, wie beim `.` in der Shell
+    except OSError:
+        pass
+    return out
+
+
+class Slot:
+    def __init__(self, zug, cfg):
+        self.zug, self.cfg, self.fd = zug, cfg, None
+
+    def __enter__(self):
+        if not self.cfg:
+            return self
+        warned = 0.0
+        while True:
+            env = read_env(self.cfg["limits_env"]) if self.cfg.get("limits_env") else {}
+            n = int(env.get("SUITE_SLOTS", self.cfg.get("slots", 3)))
+            need = int(env.get("SUITE_MIN_FREE_MB", self.cfg.get("min_free_mb", 4000)))
+            if mem_available_mb() >= need:
+                for i in range(1, n + 1):
+                    path = self.cfg["lock"] + (f".{i}" if i > 1 else "")
+                    fd = open(path, "a")
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        fd.close()
+                        continue
+                    self.fd = fd
+                    self.zug.say(f"   Testplatz {i}/{n}")
+                    return self
+            if time.time() - warned > 600:
+                self.zug.say(f"   warte auf einen Testplatz ({n} Plätze, ab {need} MB frei)")
+                warned = time.time()
+            self.zug.wait(15)
+
+    def __exit__(self, *exc):
+        if self.fd:
+            self.fd.close()
+        return False
+
+
+# ------------------------------------------------------------------------------------------ fester Arbeitsbaum
+
+def git(args, cwd=None, check=True):
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode:
+        raise Stop(f"git {' '.join(args)}: {(p.stderr or p.stdout).strip()}")
+    return p
+
+
+class Bench:
+    """Fester Arbeitsbaum eines Repos samt Prüfrezept; merkt sich Ergebnisse je Baum (in diesem Lauf)."""
+
+    def __init__(self, zug, repo, rc):
+        self.zug, self.repo, self.rc = zug, repo, rc
+        self.src = os.path.expanduser(rc["src"])
+        root = os.path.expanduser(zug.cfg["worktree_root"])
+        self.wt = os.path.join(root, repo, "_zug")
+        self.tmp = os.path.join(root, repo, "_zug.tmp")
+        self.cache = os.path.join(os.path.expanduser(zug.cfg["cache_dir"]), repo.replace("/", "_"))
+        self.stamp = os.path.join(root, repo, "_zug.deps")
+        self.memo = {}           # Baum -> rote Prüfpunkte (in diesem Lauf, Wackler schon aussortiert)
+        self.retried = set()     # Bäume, deren neues Rot schon einmal wiederholt wurde
+        self.main = None
+        self.base = None
+
+    def fetch_main(self):
+        git(["-C", self.src, "fetch", "-q", "origin", f"+refs/heads/{hm.MAIN}:refs/remotes/origin/{hm.MAIN}"])
+        return git(["-C", self.src, "rev-parse", f"refs/remotes/origin/{hm.MAIN}"]).stdout.strip()
+
+    def fetch_head(self, full, n, sha):
+        """PR-Kopf holen (refs/pull fehlt bei GitHub manchmal, dann der Branch) und gegen den geprüften Kopf halten."""
+        ref = f"refs/remotes/origin/pr/{n}"
+        p = git(["-C", self.src, "fetch", "-q", "origin", f"+refs/pull/{n}/head:{ref}"], check=False)
+        if p.returncode:
+            branch = hm.gh_json("pr", "view", str(n), "--repo", full, "--json", "headRefName")["headRefName"]
+            git(["-C", self.src, "fetch", "-q", "origin", f"+refs/heads/{branch}:{ref}"])
+        got = git(["-C", self.src, "rev-parse", ref]).stdout.strip()
+        return hm.same(got, sha)
+
+    def ensure(self):
+        if not os.path.isdir(self.wt):
+            os.makedirs(os.path.dirname(self.wt), exist_ok=True)
+            git(["-C", self.src, "worktree", "add", "-q", "--detach", self.wt, f"refs/remotes/origin/{hm.MAIN}"])
+            self.zug.say(f"   {self.repo}: fester Arbeitsbaum angelegt ({self.wt})")
+
+    def checkout(self, heads):
+        """main + heads (in dieser Reihenfolge, --no-ff). Rückgabe: (Baum, None) oder (None, Kopf mit Konflikt)."""
+        self.ensure()
+        git(["-C", self.wt, "merge", "--abort"], check=False)
+        git(["-C", self.wt, "checkout", "-q", "-f", "--detach", self.main])
+        excl = []
+        for k in self.rc.get("keep", []):
+            excl += ["-e", k]
+        git(["-C", self.wt, "clean", "-qfdx", *excl])
+        for h in heads:
+            p = git(["-C", self.wt, "-c", "user.name=herd-zug", "-c", "user.email=herd-zug@local", "merge", "-q",
+                     "--no-ff", "--no-edit", h.sha], check=False)
+            if p.returncode:
+                git(["-C", self.wt, "merge", "--abort"], check=False)
+                return None, h
+        return git(["-C", self.wt, "rev-parse", "HEAD^{tree}"]).stdout.strip(), None
+
+    def conflicts_with_main(self, h):
+        p = git(["-C", self.src, "merge-tree", "--write-tree", self.main, h.sha], check=False)
+        return p.returncode != 0
+
+    def fmt(self, cmd, **kv):
+        kv.setdefault("tmp", shlex.quote(self.tmp))
+        kv.setdefault("src", shlex.quote(self.src))
+        kv.setdefault("parallel", "")
+        kv.setdefault("tests", "")
+        return cmd.format(**kv)
+
+    def sh(self, cmd, **kv):
+        os.makedirs(self.tmp, exist_ok=True)
+        cmd = self.fmt(cmd, **kv)
+        env = dict(os.environ, TMPDIR=self.tmp)
+        p = subprocess.run(["bash", "-c", cmd], cwd=self.wt, env=env, capture_output=True, text=True)
+        self.zug.raw(f"$ ({self.repo}) {cmd}\n{p.stdout}{p.stderr}[Exit {p.returncode}]")
+        return p.returncode, p.stdout + p.stderr
+
+    def drop_tmp(self):
+        if os.path.isdir(self.tmp):
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def prepare(self):
+        for rel in self.rc.get("copy", []):
+            a = os.path.join(self.src, rel)
+            if os.path.exists(a):
+                os.makedirs(os.path.dirname(os.path.join(self.wt, rel)), exist_ok=True)
+                shutil.copy2(a, os.path.join(self.wt, rel))
+        for rel, text in (self.rc.get("write") or {}).items():
+            with open(os.path.join(self.wt, rel), "w") as f:
+                f.write(text)
+        deps = self.rc.get("deps")
+        if deps:
+            h = hashlib.sha256()
+            for rel in deps.get("files", []):
+                try:
+                    with open(os.path.join(self.wt, rel), "rb") as f:
+                        h.update(rel.encode() + b"\0" + f.read())
+                except OSError:
+                    h.update(rel.encode() + b"\0-")
+            want = h.hexdigest()
+            kept = all(os.path.exists(os.path.join(self.wt, k)) for k in self.rc.get("keep", []))
+            have = open(self.stamp).read().strip() if os.path.exists(self.stamp) else ""
+            if not kept or have != want:
+                self.zug.say(f"   {self.repo}: Abhängigkeiten installieren ({'neu' if not kept else 'geändert'})")
+                rc, out = self.sh(deps["run"])
+                if rc:
+                    raise Stop(f"{self.repo}: Abhängigkeiten ließen sich nicht installieren (Exit {rc}, "
+                               f"{self.zug.detail})")
+                with open(self.stamp, "w") as f:
+                    f.write(want + "\n")
+        if self.rc.get("prepare"):
+            rc, out = self.sh(self.rc["prepare"])
+            if rc:
+                raise Stop(f"{self.repo}: prepare fehlgeschlagen (Exit {rc}, {self.zug.detail})")
+        self.drop_tmp()
+
+    def run_checks(self):
+        """Alle Prüfungen auf dem ausgecheckten Baum → Menge roter Prüfpunkte (Test-IDs bzw. Prüfnamen)."""
+        reds = set()
+        for chk in self.rc["checks"]:
+            self.zug.check_halt()
+            if chk.get("slot"):
+                with self.zug.slot():
+                    par, frei = self.zug.parallel()
+                    self.zug.say(f"   {self.repo}: {chk['name']} {par or 'seriell'} ({frei} MB frei)")
+                    rc, out = self.sh(chk["run"], parallel=par)
+            else:
+                par, frei = self.zug.parallel()
+                rc, out = self.sh(chk["run"], parallel=par)
+            self.drop_tmp()
+            if chk.get("kind") == "pytest":
+                if not re.search(r"\d+ (passed|failed)", out):
+                    raise Stop(f"{self.repo}: {chk['name']} lief nicht (keine Abschlusszeile) — Setup prüfen, "
+                               f"{self.zug.detail}")
+                reds |= {f"{m}" for m in re.findall(r"^FAILED (\S+)", out, re.M)}
+            elif rc:
+                reds.add(chk["name"])
+        return reds
+
+    def retry(self, items):
+        """Rote Test-IDs einmal einzeln wiederholen; zurück kommt, was rot bleibt (Wackler fallen heraus)."""
+        tests = {i for i in items if "::" in i}
+        if not tests:
+            return set(items)
+        chk = next((c for c in self.rc["checks"] if c.get("kind") == "pytest" and c.get("retry")), None)
+        if not chk:
+            return set(items)
+        # Parameter-IDs mit Leerzeichen kommen abgeschnitten an: die ganze Testfunktion wiederholen
+        funcs = sorted({re.sub(r"\[.*$", "", t) for t in tests})
+        rc, out = self.sh(chk["retry"], tests=" ".join(shlex.quote(f) for f in funcs))
+        self.drop_tmp()
+        if rc == 0:
+            return set(items) - tests
+        # nur ein Lauf mit Exit 0 spricht frei — ohne lesbare FAILED-Zeilen („no tests ran“) bleibt alles rot
+        again = {re.sub(r"\[.*$", "", a) for a in re.findall(r"^FAILED (\S+)", out, re.M)}
+        if not again:
+            return set(items)
+        return (set(items) - tests) | {t for t in tests if re.sub(r"\[.*$", "", t) in again}
+
+    def tested_base(self):
+        """Rot auf main: aus dem Cache des Baums oder frisch (dann Wackler aussortiert und gemerkt)."""
+        tree, _ = self.checkout([])
+        os.makedirs(self.cache, exist_ok=True)
+        path = os.path.join(self.cache, f"{tree}.rot")
+        if os.path.exists(path):
+            with open(path) as f:
+                reds = {ln.strip() for ln in f if ln.strip()}
+            self.zug.say(f"   {self.repo}: main {self.main[:7]} aus dem Cache ({len(reds)} rot)")
+        else:
+            self.zug.say(f"   {self.repo}: Prüfung auf main {self.main[:7]}")
+            self.prepare()
+            reds = self.run_checks()
+            if reds:
+                reds = self.retry(reds)
+            write_cache(path, reds)
+        self.memo[tree] = reds
+        self.base = reds
+        return reds
+
+    def new_reds(self, units):
+        """Neu rot gegenüber main mit den PR-Köpfen dieser Einheiten; Konflikt zählt als rot."""
+        heads = [h for u in units for h in u.heads if h.repo == self.repo]
+        tree, bad = self.checkout(heads)
+        if bad:
+            return {f"Konflikt beim Zusammenführen von {bad.label}"}, None
+        if tree not in self.memo:
+            self.zug.say(f"   {self.repo}: Prüfung mit {', '.join(u.name for u in units)}")
+            self.prepare()
+            self.memo[tree] = self.run_checks()
+        new = self.memo[tree] - self.base
+        if new and tree not in self.retried:
+            self.zug.say(f"   {self.repo}: neu rot, wiederhole einzeln: {' '.join(sorted(new))}")
+            still = self.retry(new)
+            self.memo[tree] -= new - still
+            self.retried.add(tree)
+            new = still
+        return new, tree
+
+
+def write_cache(path, reds):
+    with open(path + ".tmp", "w") as f:
+        f.write("".join(f"{r}\n" for r in sorted(reds)))
+    os.replace(path + ".tmp", path)
+
+
+# ------------------------------------------------------------------------------------------ Slices und Einheiten
+
+class Head:
+    def __init__(self, slice_name, repo, full, n, sha):
+        self.slice, self.repo, self.full, self.n, self.sha = slice_name, repo, full, int(n), sha
+
+    @property
+    def label(self):
+        return f"{self.repo}#{self.n}"
+
+    @property
+    def field(self):
+        return f"{self.repo}#{self.n}@{self.sha}"
+
+
+class Unit:
+    """Ein Paket aus eigenem `together_with` — fährt ganz mit oder gar nicht."""
+
+    def __init__(self, slices, heads, order):
+        self.slices, self.heads, self.order = slices, heads, order
+
+    @property
+    def name(self):
+        return "+".join(self.slices)
+
+    @property
+    def repos(self):
+        return sorted({h.repo for h in self.heads})
+
+    def key(self, mains):
+        return json.dumps([sorted(h.field for h in self.heads), {r: mains.get(r) for r in self.repos}])
+
+
+def read_list(path, extra):
+    names = []
+    if path:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                w = line.split("#", 1)[0].split()
+                if w:
+                    names.append(w[0])
+    return list(dict.fromkeys(names + list(extra)))
+
+
+def strip_train_headers(herd):
+    """Eigene together_with-Zeilen früherer Züge entfernen; vorher vorhandene Partner wiederherstellen."""
+    for fn in sorted(os.listdir(herd)):
+        if not fn.endswith(".task.md"):
+            continue
+        path = os.path.join(herd, fn)
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+        out, changed, head = [], False, True
+        for ln in lines:
+            if head and not ln.strip():
+                head = False
+            if head and ln.startswith("together_with:") and MARK in ln:
+                changed = True
+                m = re.search(r"vorher: (.*)$", ln.rstrip("\n"))
+                if m and m.group(1).strip():
+                    out.append(f"together_with: {m.group(1).strip()}\n")
+                continue
+            out.append(ln)
+        if changed:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                f.writelines(out)
+            os.replace(path + ".tmp", path)
+
+
+def set_train_headers(herd, slices, run_id):
+    for s in slices:
+        path = os.path.join(herd, f"{s}.task.md")
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+        own = he.task_header(herd, s).get("together_with", [])
+        partners = sorted(set(own) | (set(slices) - {s}))
+        line = f"together_with: {', '.join(partners)} {MARK} {run_id}" + (f" vorher: {', '.join(own)}" if own else "")
+        out, done, head = [], False, True
+        for ln in lines:
+            if head and not ln.strip():
+                head = False
+            if head and not done and ln.startswith("together_with:"):
+                out.append(line + "\n")
+                done = True
+                continue
+            out.append(ln)
+        if not done:
+            out.insert(0, line + "\n")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.writelines(out)
+        os.replace(path + ".tmp", path)
+
+
+def merge_order(herd, s):
+    try:
+        with open(os.path.join(herd, f"{s}.merge-order")) as f:
+            return ",".join(x.strip() for x in re.split(r"[,\s]+", f.read()) if x.strip())
+    except OSError:
+        return ""
+
+
+def collect(zug, names):
+    """Einheiten des Zugs und die, die nicht mitfahren (mit Grund)."""
+    herd = zug.herd
+    st = he.state(herd)
+    units, left, seen = [], [], set()
+    for s in names:
+        if s in seen:
+            continue
+        ph = (st.get(s) or {}).get("phase")
+        if ph != "review_ok":
+            if ph != "merged":
+                left.append((s, f"ist {ph or 'ohne Ereignisse'}"))
+            seen.add(s)
+            continue
+        pkg = [p for p in he.package(herd, s) if (st.get(p) or {}).get("phase") != "merged"]
+        seen.update(pkg)
+        why = [f"Partner {p} ist {(st.get(p) or {}).get('phase')}" for p in pkg
+               if (st.get(p) or {}).get("phase") != "review_ok"]
+        heads = []
+        for p in pkg:
+            if why:
+                break
+            base = he.task_header(herd, p).get("stacked_on")
+            if base and base not in pkg and (st.get(base) or {}).get("phase") != "merged":
+                why.append(f"{p} ist auf {base} gestapelt, das nicht mitfährt")
+            prs = st[p].get("prs") or []
+            if not prs:
+                why.append(f"{p}: review_ok ohne prs")
+            for raw in prs:
+                m = hm.PR_RE.match(str(raw))
+                if not m:
+                    why.append(f"{p}: PR {raw!r} unlesbar")
+                    continue
+                repo = hm.clash.repo_short(m["repo"])
+                if repo not in zug.cfg["repos"]:
+                    why.append(f"kein Prüfrezept für {repo}")
+                    continue
+                heads.append(Head(p, m["repo"], hm.full_repo(m["repo"], herd, p), m["n"], m["sha"]))
+        orders = {merge_order(herd, p) for p in pkg} - {""}
+        if len(orders) > 1:
+            why.append("widersprüchliche .merge-order im Paket")
+        if why:
+            left.append(("+".join(pkg), "; ".join(why)))
+            continue
+        units.append(Unit(pkg, heads, orders.pop() if orders else ""))
+    return units, left
+
+
+# ------------------------------------------------------------------------------------------ Phasen
+
+def herd_phase(zug, s, phase, note, **fields):
+    cmd = [sys.executable, os.path.join(HERE, "herd-phase"), zug.herd, s, phase, "--by", "orchestrator",
+           "--note", note]
+    for k, v in fields.items():
+        cmd += ["--field", f"{k}={json.dumps(v, ensure_ascii=False)}"]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode:
+        raise Stop(f"herd-phase {s} {phase}: {(p.stderr or p.stdout).strip()}")
+
+
+def befund(zug, unit, run_id, why, details, others):
+    zug.say(f"   BEFUND {unit.name}: {why} ({', '.join(sorted(details))[:200]})")
+    if zug.check_only:
+        return
+    for s in unit.slices:
+        rel = f"{s}.befunde-{run_id}.md"
+        with open(os.path.join(zug.herd, rel), "w", encoding="utf-8") as f:
+            f.write(f"# {s}: Merge-Zug {run_id} — {why}\n\n"
+                    f"Der Merge-Zug hat main zusammen mit den PR-Köpfen dieser Slice geprüft"
+                    + (f" (dazu im Zug: {', '.join(others)})" if others else "") + ". Ergebnis: "
+                    f"{why}. Die PR-Köpfe wurden nicht verändert; nichts wurde gemergt.\n\n"
+                    "## Neu rot bzw. Konflikt\n\n" + "".join(f"- `{d}`\n" for d in sorted(details)) +
+                    f"\n## Prüfen\n\nmain auschecken, den PR-Kopf dazumergen, die genannten Tests laufen lassen. "
+                    f"Ausgaben des Zugs: `{os.path.basename(zug.detail)}` im Herdenordner.\n\n"
+                    f"## Geprüfte Köpfe\n\n" + "".join(f"- {h.field}\n" for h in unit.heads if h.slice == s))
+        herd_phase(zug, s, "review_running", f"Merge-Zug {run_id}", run_id=run_id)
+        herd_phase(zug, s, "review_befund", f"Merge-Zug {run_id}: {why}: {' '.join(sorted(details))[:300]}",
+                   run_id=run_id, befunde_file=rel)
+        zug.say(f"   {s} → review_befund ({rel})")
+
+
+# ------------------------------------------------------------------------------------------ eine Runde
+
+def bench(zug, repo):
+    if repo not in zug.benches:
+        zug.benches[repo] = Bench(zug, repo, zug.cfg["repos"][hm.clash.repo_short(repo)])
+    return zug.benches[repo]
+
+
+def find_culprit(b, prefix, cands):
+    """Bisektion: main+prefix ist sauber, main+prefix+cands nicht → die Einheit, die das Rot bringt."""
+    while len(cands) > 1:
+        half = len(cands) // 2
+        left, right = cands[:half], cands[half:]
+        new, _ = b.new_reds(prefix + left)
+        if new:
+            cands = left
+        else:
+            prefix, cands = prefix + left, right
+    new, _ = b.new_reds(prefix + cands)
+    if not new:
+        return None, set(), prefix  # Rot nur im Zusammenspiel oder ein Wackler: keiner Einheit zuzuordnen
+    return cands[0], new, prefix
+
+
+def test_round(zug, units, run_id):
+    """Prüft so lange, bis jede verbliebene Einheit in jedem Repo sauber mitfährt. Rückgabe: Einheiten, Bäume."""
+    removed = True
+    trees, passed = {}, {}
+    while removed and units:
+        removed = False
+        for repo in sorted({r for u in units for r in u.repos}, key=hm.repo_rank):
+            zug.check_halt()
+            b = bench(zug, repo)
+            if b.base is not None and passed.get(repo) == [u.name for u in units if repo in u.repos]:
+                continue  # in diesem Repo hat sich seit dem sauberen Lauf nichts geändert
+            if b.base is None:
+                b.main = b.fetch_main()
+                b.tested_base()
+            mine = [u for u in units if repo in u.repos]
+            # Konflikte zuerst: mit main allein = Befund, nur mit dem Zug = zurückstellen
+            while mine:
+                heads = [h for u in mine for h in u.heads if h.repo == repo]
+                _, bad = b.checkout(heads)
+                if not bad:
+                    break
+                u = next(x for x in mine if bad in x.heads)
+                units.remove(u)
+                mine.remove(u)
+                removed = True
+                if b.conflicts_with_main(bad):
+                    befund(zug, u, run_id, f"Konflikt mit main {b.main[:7]}", {f"{bad.label} ({repo})"},
+                           [x.name for x in mine])
+                else:
+                    zug.say(f"   zurückgestellt {u.name}: {bad.label} kollidiert nur mit anderen PRs des Zugs")
+            if not mine:
+                continue
+            new, tree = b.new_reds(mine)
+            while new and mine:
+                u, why, prefix = find_culprit(b, [], mine)
+                if u is None:
+                    raise Stop(f"{repo}: neu rot im Zug ({' '.join(sorted(new))}), aber keiner Slice zuzuordnen "
+                               f"— nichts geschrieben, {zug.detail}")
+                units.remove(u)
+                mine.remove(u)
+                removed = True
+                befund(zug, u, run_id, f"neu rot in {repo} gegenüber main {b.main[:7]}", why,
+                       [x.name for x in prefix])
+                new, tree = b.new_reds(mine) if mine else (set(), None)
+            trees.pop(repo, None)
+            if mine:
+                trees[repo] = (tree, b.memo.get(tree, set()))
+                passed[repo] = [x.name for x in mine]
+                zug.say(f"   {repo}: sauber mit {', '.join(x.name for x in mine)}")
+    return units, trees
+
+
+def one_round(zug, names, attempted=None):
+    """Eine Zugfahrt. Rückgabe 0 = gemergt / nichts zu tun, 1 = Stopp. attempted: Schleife, Schlüssel je Einheit."""
+    run_id = "zug-" + datetime.datetime.now(datetime.timezone.utc).strftime("%m%dT%H%M%S")
+    if not (zug.dry or zug.check_only):
+        strip_train_headers(zug.herd)
+    units, left = collect(zug, names)
+    for name, why in left:
+        zug.tell(name, f"nicht im Zug: {name} — {why}")
+    live, mains = [], {}
+    for u in units:
+        bad = []
+        for h in u.heads:
+            pr = hm.pr_view(h.full, h.n, settle=False)
+            if pr.get("state") != "OPEN" or not hm.same(pr.get("headRefOid"), h.sha):
+                bad.append(f"{h.label} ist {pr.get('state')} mit Kopf {str(pr.get('headRefOid'))[:7]}, "
+                           f"reviewt {h.sha[:7]} — volles Review nötig")
+            if h.repo not in mains:
+                mains[h.repo] = hm.main_sha(h.full)
+        if bad:
+            zug.tell(u.name, f"nicht im Zug: {u.name} — {'; '.join(bad)}")
+            continue
+        if attempted is not None and attempted.get(u.name) == u.key(mains):
+            continue
+        live.append(u)
+    orders = [u.order for u in live if u.order]
+    if orders:
+        first = orders[0]
+        for u in [x for x in live if x.order and x.order != first]:
+            zug.tell(u.name, f"nicht im Zug: {u.name} — andere Merge-Reihenfolge ({u.order} statt {first}), "
+                             "nächster Zug")
+            live.remove(u)
+    if not live:
+        zug.tell("", "kein Slice wartet auf den Zug")
+        zug.state(run=run_id, doing="nichts zu tun", left=left)
+        return 0
+    zug.told.clear()
+    zug.say(f"Zug {run_id}: {', '.join(u.name for u in live)}")
+    zug.state(run=run_id, doing="prüft", train=[u.name for u in live], left=left)
+    if zug.dry:
+        for u in live:
+            zug.say(f"   {u.name}: {', '.join(h.field for h in u.heads)}")
+        par, frei = zug.parallel()
+        zug.say(f"   Testlauf jetzt: {par or 'seriell'} ({frei} MB frei); Platte: "
+                f"{shutil.disk_usage(os.path.expanduser(zug.cfg['worktree_root'])).free / 1024 ** 3:.1f} GB frei")
+        return 0
+    open(zug.detail, "w").close()
+    zug.disk_ok()
+    zug.benches = {}
+    for u in live:
+        for h in u.heads:
+            if not bench(zug, h.repo).fetch_head(h.full, h.n, h.sha):
+                raise Stop(f"{h.label}: geholter Kopf ≠ reviewt {h.sha[:7]}")
+    ok = live
+    for tries in range(int(zug.cfg["main_moved_retries"]) + 1):
+        ok, trees = test_round(zug, list(ok), run_id)
+        # 09.12.: #600 landete mitten im Zug, herd-merge lehnte danach alles als veraltet ab
+        moved = [r for r, b in zug.benches.items() if b.base is not None and b.fetch_main() != b.main]
+        if not moved:
+            break
+        zug.say(f"main hat sich während der Prüfung bewegt ({', '.join(moved)}) — prüfe neu")
+        for r in moved:
+            zug.benches[r].base, zug.benches[r].memo, zug.benches[r].retried = None, {}, set()
+    else:
+        raise Stop("main bewegt sich ständig — Zug abgebrochen, kein review_ok geschrieben")
+    if attempted is not None:
+        for u in live:
+            attempted[u.name] = u.key(mains)
+    for repo, (tree, reds) in trees.items():
+        b = zug.benches[repo]
+        if tree:
+            write_cache(os.path.join(b.cache, f"{tree}.rot"), reds & b.base)
+    if not ok:
+        zug.say("Zug leer nach der Prüfung")
+        zug.state(run=run_id, doing="leer nach der Prüfung", left=left)
+        return 0
+    slices = sorted(s for u in ok for s in u.slices)
+    if zug.check_only:
+        zug.say(f"nur geprüft: sauber {', '.join(slices)} (nichts geschrieben)")
+        return 0
+    st = he.state(zug.herd)
+    for u in ok:
+        for s in u.slices:
+            mine = [h for h in u.heads if h.slice == s]
+            mains_f = sorted({f"{h.repo}@{zug.benches[h.repo].main}" for h in mine})
+            herd_phase(zug, s, "review_running", f"Merge-Zug {run_id}", run_id=run_id)
+            herd_phase(zug, s, "review_ok", f"Merge-Zug {run_id}: zusammen mit {len(slices) - 1} weiteren geprüft, "
+                       "keine neuen roten Tests", prs=[h.field for h in mine], main=mains_f, run_id=run_id,
+                       lows=(st.get(s) or {}).get("lows") or [])
+    set_train_headers(zug.herd, slices, run_id)
+    order = next((u.order for u in ok if u.order), "")
+    env = dict(os.environ)
+    if order:
+        env["HERD_MERGE_ORDER"] = order
+    zug.say(f"review_ok + together_with für {', '.join(slices)}; herd-merge{' (Reihenfolge ' + order + ')' if order else ''}")
+    zug.state(run=run_id, doing="mergt", train=slices, left=left)
+    p = subprocess.run([sys.executable, os.path.join(HERE, "herd-merge"), zug.herd, slices[0], "--go", zug.go],
+                       capture_output=True, text=True, env=env)
+    zug.raw(p.stdout + p.stderr)
+    merged = [s for s in slices if (he.last(zug.herd, s) or {}).get("phase") == "merged"]
+    for s in merged:
+        if zug.cfg.get("after_merge"):
+            q = subprocess.run(["bash", "-c", zug.cfg["after_merge"].format(slice=shlex.quote(s))],
+                               capture_output=True, text=True)
+            zug.raw(f"$ after_merge {s}\n{q.stdout}{q.stderr}[Exit {q.returncode}]")
+    if "done: package merged" not in p.stdout:
+        last = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["?"]
+        zug.say(f"herd-merge Exit {p.returncode}: {last[0][:300]}")
+        zug.state(run=run_id, doing="Merge gestoppt", merged=merged, train=slices, left=left)
+        return 1
+    zug.say(f"gemergt: {', '.join(merged)}")
+    zug.state(run=run_id, doing="gemergt", merged=merged, left=left)
+    return 0
+
+
+# ------------------------------------------------------------------------------------------ Aufruf
+
+def load_config(path):
+    with open(path, encoding="utf-8") as f:
+        return load_config_dict(json.load(f))
+
+
+def load_config_dict(raw):
+    cfg = json.loads(json.dumps(DEFAULTS))
+    for k, v in raw.items():
+        if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+            cfg[k].update(v)
+        else:
+            cfg[k] = v
+    for name, rc in cfg["repos"].items():
+        if "src" not in rc or not rc.get("checks"):
+            raise ValueError(f"repos.{name}: src und checks sind Pflicht")
+    return cfg
+
+
+def parse_until(text):
+    if not text:
+        return None
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def main():
+    if "--selftest" in sys.argv[1:]:
+        test = os.path.join(HERE, "..", "tests", "zug", "test_herd_zug.py")
+        if not os.path.exists(test):
+            print(f"herd-zug: Selbsttest liegt in {test}, hier nicht vorhanden", file=sys.stderr)
+            return 2
+        return subprocess.call([sys.executable, test])
+    ap = argparse.ArgumentParser(prog="herd-zug", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__.split("\n\n", 1)[1])
+    ap.add_argument("herd")
+    ap.add_argument("slice", nargs="*", help="zusätzlich zu --slices")
+    ap.add_argument("--slices", help="Datei: eine Slice je Zeile, # = auskommentiert (wird je Runde neu gelesen)")
+    ap.add_argument("--config", help="Prüfrezepte (Vorgabe <herd>/zug.json)")
+    ap.add_argument("--go", help="Wortlaut des Merge-Worts; ohne ihn wird nicht gemergt")
+    ap.add_argument("--dry-run", action="store_true", help="nur der Plan, keine Prüfung, nichts geschrieben")
+    ap.add_argument("--check-only", action="store_true", help="prüfen, aber keine Phase schreiben, nicht mergen")
+    ap.add_argument("--loop", action="store_true", help="Runde um Runde, bis --until oder --halt")
+    ap.add_argument("--until", help="ISO-Zeit, ab der kein Zug mehr startet (Ende des Merge-Worts)")
+    ap.add_argument("--halt", help="Datei: existiert sie, hört der Zug auf (Vorgabe <herd>/herd-zug.halt)")
+    ap.add_argument("--pause", type=float, default=60, help="Sekunden zwischen zwei Runden (Schleife)")
+    a = ap.parse_args()
+    herd = os.path.abspath(a.herd)
+    go = (a.go or "").strip()
+    if not os.path.isdir(herd):
+        print(f"herd-zug: kein Herdenordner {herd}", file=sys.stderr)
+        return 2
+    if not (a.dry_run or a.check_only) and not go:
+        print("herd-zug: abgelehnt — ohne --go \"<Wortlaut>\" wird nie gemergt", file=sys.stderr)
+        return 2
+    if not a.slices and not a.slice:
+        print("herd-zug: keine Slices (--slices <datei> oder Namen)", file=sys.stderr)
+        return 2
+    try:
+        cfg = load_config(a.config or os.path.join(herd, "zug.json"))
+    except (OSError, ValueError) as e:
+        print(f"herd-zug: Konfiguration: {e}", file=sys.stderr)
+        return 2
+    zug = Zug(herd, cfg, go, a.halt or os.path.join(herd, "herd-zug.halt"), parse_until(a.until),
+              dry=a.dry_run, check_only=a.check_only)
+    lock = open(os.path.join(herd, "herd-zug.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("herd-zug: in dieser Herde fährt schon ein Zug", file=sys.stderr)
+        return 2
+    attempted = {} if a.loop else None
+    rc = 0
+    try:
+        while True:
+            zug.check_halt()
+            try:
+                rc = one_round(zug, read_list(a.slices, a.slice), attempted)
+            except Stop as e:
+                zug.say(f"STOPP: {e}")
+                zug.state(doing=f"Stopp: {e}")
+                rc = 1
+            if not a.loop:
+                return rc
+            zug.wait(a.pause if rc == 0 else max(a.pause, float(cfg["stop_pause_s"])))
+    except Halt as e:
+        zug.say(f"Ende ({e})")
+        zug.state(doing=f"Ende ({e})")
+        return 3 if not a.loop else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

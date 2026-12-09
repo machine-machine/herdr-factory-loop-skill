@@ -1,0 +1,61 @@
+{
+  "_": "Prüfrezepte für herd-zug (docs/herd-zug.md). Als <herd>/zug.json ablegen; Pfade an die Herde anpassen.",
+  "worktree_root": "~/.herdr/worktrees",
+  "cache_dir": "~/.m2herd/state/reprobe-cache",
+  "min_free_gb": 8,
+  "disk_cleanup": ["uv cache prune -q"],
+  "parallel": {"high_mb": 12000, "high": 6, "low": 3, "serial_below_mb": 5000},
+  "slot": {
+    "lock": "/workspace/.m2herd/dispatch/herde-aga-r3/suite.lock",
+    "limits_env": "/workspace/.m2herd/dispatch/herde-aga-r3/limits.env",
+    "slots": 3,
+    "min_free_mb": 5000
+  },
+  "after_merge": "bash /workspace/.m2herd/dispatch/tickets-2311/nach-merge.sh {slice} >> /workspace/.m2herd/dispatch/herde-aga-r3/nach-merge-plan30h.log 2>&1",
+  "repos": {
+    "gst-gen-api": {
+      "src": "/workspace/gst-gen-api",
+      "keep": [".venv"],
+      "copy": [".env", "configs/users.yaml"],
+      "deps": {
+        "files": ["pyproject.toml", "uv.lock"],
+        "run": "[ -x .venv/bin/python ] || uv venv -q .venv --python {src}/.venv/bin/python; uv pip freeze --python {src}/.venv/bin/python | grep -v -E '^(-e |gst.gen.api)' > {tmp}/req.txt && uv pip install -q --python .venv/bin/python -r {tmp}/req.txt 'pytest-xdist>=3.5' && uv pip install -q --python .venv/bin/python -e '.[dev]'"
+      },
+      "prepare": "uv pip install -q --python .venv/bin/python --no-deps -e .",
+      "checks": [
+        {
+          "name": "pytest",
+          "kind": "pytest",
+          "slot": true,
+          "run": "USERS_FILE=./configs/users.yaml .venv/bin/python -m pytest -q -p no:cacheprovider -rf {parallel} --basetemp={tmp}/basetemp",
+          "retry": "USERS_FILE=./configs/users.yaml .venv/bin/python -m pytest -q -p no:cacheprovider -rf --basetemp={tmp}/basetemp {tests}"
+        }
+      ]
+    },
+    "gst-gen-ui": {
+      "src": "/workspace/gst-gen-ui",
+      "keep": ["node_modules"],
+      "copy": [".env"],
+      "write": {".env.local": "NEXT_PUBLIC_API_BASE=/api\n"},
+      "deps": {"files": ["package-lock.json"], "run": "npm ci --no-audit --no-fund --prefer-offline"},
+      "checks": [
+        {"name": "tsc", "run": "npx tsc --noEmit"},
+        {"name": "lint", "run": "npm run lint"}
+      ]
+    },
+    "artenschutz-ingest": {
+      "src": "/workspace/artenschutz-ingest",
+      "keep": [".venv"],
+      "deps": {"files": ["pyproject.toml", "uv.lock"], "run": "uv sync -q --extra dev"},
+      "checks": [
+        {
+          "name": "pytest",
+          "kind": "pytest",
+          "slot": true,
+          "run": ".venv/bin/python -m pytest -q -p no:cacheprovider -m 'not live' -rf --basetemp={tmp}/basetemp",
+          "retry": ".venv/bin/python -m pytest -q -p no:cacheprovider -m 'not live' -rf --basetemp={tmp}/basetemp {tests}"
+        }
+      ]
+    }
+  }
+}
