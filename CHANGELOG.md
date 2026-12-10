@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **herd-zug — Merge-Zug** (`docs/herd-zug.md`): prüft alle review_ok-Slices der Merge-Liste je Repo zusammen
+  (main aus dem Cache oder frisch, dann main + alle PR-Köpfe), schreibt ohne neues Rot ein frisches review_ok
+  (prs, main, run_id, lows) und mergt alles mit einem `herd-merge`-Paket (`together_with … # zug`). Bei Rot
+  Bisektion: die schuldige Einheit geht auf `review_befund` mit Befunddatei, der Rest fährt weiter; Konflikt nur
+  mit dem Zug = zurückgestellt. Bewegt sich main während der Prüfung, wird neu geprüft statt veraltet geschrieben.
+  Fester Arbeitsbaum je Repo (`_zug`, venv/node_modules bleiben, `deps` nur bei geänderten Abhängigkeiten),
+  Temp-Ordner nach jedem Lauf gelöscht, Platte vor dem Lauf geprüft (erst aufräumen, dann warten), main-Cache je
+  Baum für jedes Repo (auch UI), Testplatz über die suite-slot-Sperren, `-n 6` bei genug Speicher, sonst `-n 3`.
+  `--loop --until --halt` ersetzt eine Schleife wie `merge-plan30h.sh`. Rezepte: `templates/herd/zug.json.example`.
 - **G6 staging.** A merge rolls out to staging first, the project's staging check runs against the
   deployed staging after every deploy, and production follows only on the human's verbatim word in
   the current turn (`docs/factory-v3.md` §1, SKILL.md §11.4, `ORCHESTRATOR.md` §8). Events `staged`

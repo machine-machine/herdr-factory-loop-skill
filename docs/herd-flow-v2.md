@@ -121,6 +121,11 @@ All in `scripts/`, linked by `install.sh` into `~/.local/bin` without the extens
   only then delete the parent branch. Writes `merged` with the go words. After each merge marks every
   other `review_ok` package of the same repo stale (computed) and prints what to re-probe.
   Stops at the first failure — never continues past a half-merged package.
+- `herd-zug <herd> --slices <list> --go "<verbatim words>" [--loop]` — merge train instead of one
+  re-probe per slice: tests main and main + every waiting PR head together per repo, bisects a red down
+  to the guilty package (`review_befund`), writes fresh `review_ok` for the rest and merges them as one
+  `herd-merge` package. Fixed worktree per repo, main-run cache per tree, disk check, suite slots
+  ([herd-zug.md](herd-zug.md)).
 - `herd-recover <herd>` — after a crash/reboot: reconciles events with live herdr panes, sessions and
   GitHub; appends correcting events with `by: recover`; checks every repo for empty git objects
   (`find .git/objects -type f -empty`) and reports them; restarts the board with `--anchor`.

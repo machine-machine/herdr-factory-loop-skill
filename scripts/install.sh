@@ -455,7 +455,7 @@ M2HERD_BINS=(
   "m2herd.sh=m2herd" "m2herd-up.sh=m2herd-up" "m2herd-migrate=m2herd-migrate"
   "herd-board=herd-board" "herd-spawn.sh=herd-spawn"
   "herd-phase=herd-phase" "herd-watch=herd-watch" "herd-limits=herd-limits" "herd-recover=herd-recover"
-  "herd-clash=herd-clash" "herd-merge=herd-merge" "herd-context=herd-context"
+  "herd-clash=herd-clash" "herd-merge=herd-merge" "herd-zug=herd-zug" "herd-context=herd-context"
   "m2herd-purge=m2herd-purge" "m2herd-steer=m2herd-steer"
 )
 install_m2herd_bins() {
