@@ -2363,6 +2363,16 @@ def open_panel(anchor, given):
             return json.loads(r.stdout)
         except ValueError:
             return {}
+    # After a VM or herdr restart the old board pane comes back as an empty shell with the board's title: reuse it
+    # (or close it when its terminal is dead) instead of splitting a second board panel next to it (12.12.).
+    panes = set(tab_panes(anchor))
+    listing = herdr("pane", "list").get("result", {}).get("panes", [])
+    for p in listing:
+        if p.get("pane_id") in panes and p.get("pane_id") != anchor and p.get("label") == t("title"):
+            if p.get("revision", 0) >= 1 and herdr("pane", "run", p["pane_id"], "clear; herd-board --anchor " + shlex.quote(anchor) +
+                                                    "".join(" " + shlex.quote(g) for g in given)).get("result"):
+                return
+            herdr("pane", "close", p["pane_id"])
     res = herdr("pane", "split", "--pane", anchor, "--direction", "right", "--ratio", "0.6667",
                 "--cwd", os.getcwd(), "--no-focus")
     new = res.get("result", {}).get("pane", {}).get("pane_id")
