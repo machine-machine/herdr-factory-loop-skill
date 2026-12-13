@@ -35,6 +35,20 @@
 #   HERD_SPAWN_ENV          extra shell words run before claude
 #   HERD_RESUME             note for a plain --resume (default: a restart note)
 #   HERD_SPAWN_CONTEXT=0    do not regenerate <slice>.ctx.worker.md with herd-context before the start
+#
+# Codex workers (header `agent: codex`, default `agent: claude`): `model:` (default gpt-6.1-sol) must be listed in
+# $HERD_CODEX_MODELS (default ~/.config/herd/codex-modelle.txt — the models the ChatGPT plan allows), `effort:`
+# low|medium|high|xhigh (default medium) becomes -c model_reasoning_effort. Plan usage only, never API cost:
+# the start refuses (exit 6) unless `codex login status` under forced_login_method="chatgpt" and without any
+# OPENAI_* key reports ChatGPT; Codex itself runs under `env -u OPENAI_API_KEY …` with forced_login_method=
+# "chatgpt" and check_for_update_on_startup=false — there is no fallback to the API or to another model.
+# Sandbox: workspace-write (+ network) with --approve-for-me, writable: the worktrees, their git dirs, the herd
+# dir, $HERD_CODEX_DIRS (space separated) and the header `codex_dirs:` (comma separated). The prompt (written to
+# <herd>/<slice>.codex-prompt.md) carries the fixed rule block $HERD_CODEX_RULES (default
+# ~/.config/herd/codex-regeln.md), since Codex does not read CLAUDE.md. HERD_REPORT_PANE overrides where the
+# worker reports (default: the anchor; `-` = no report message). The Codex session id is read from herdr
+# (agent_session, reported by the herdr codex hook) or the newest rollout in ~/.codex/sessions for the worktree;
+# --resume runs `codex resume <id>` (or `codex resume --last` in the worktree when no id was recorded).
 set -euo pipefail
 
 here=$(dirname "$(realpath "$0")")
@@ -73,7 +87,12 @@ sys.path.insert(0, sys.argv[1])
 import herd_events as he
 herd, s, resume = sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 hdr = he.task_header(herd, s)
-out = {"model": hdr.get("model") or "claude-opus-5-5", "effort": hdr.get("effort") or "high"}
+agent = (hdr.get("agent") or "claude").strip().lower()
+if agent == "codex":
+    out = {"agent": agent, "model": hdr.get("model") or "gpt-6.1-sol", "effort": hdr.get("effort") or "medium",
+           "codex_dirs": [d.strip() for d in (hdr.get("codex_dirs") or "").split(",") if d.strip()]}
+else:
+    out = {"agent": agent, "model": hdr.get("model") or "claude-opus-5-5", "effort": hdr.get("effort") or "high"}
 try:
     out["repos"] = he.repos(herd, s)
 except ValueError as e:
@@ -98,12 +117,30 @@ err=$(jq -r '.error // empty' <<<"$meta")
 model=$(jq -r .model <<<"$meta"); effort=$(jq -r .effort <<<"$meta")
 phase=$(jq -r .phase <<<"$meta"); befunde=$(jq -r .befunde_file <<<"$meta")
 sid_old=$(jq -r .session_id <<<"$meta"); last_pane=$(jq -r .last_pane <<<"$meta")
+agent=$(jq -r .agent <<<"$meta")
 model_re='^[][A-Za-z0-9._:@-]+$'   # e.g. claude-opus-5-5, claude-opus-5-5[1m]
 [[ $model =~ $model_re ]] || die "bad model '$model' in $slice.task.md"
-case $effort in low|medium|high|xhigh|max) ;; *) die "bad effort '$effort' in $slice.task.md (low|medium|high|xhigh|max)" ;; esac
+case $agent in
+  claude)
+    case $effort in low|medium|high|xhigh|max) ;; *) die "bad effort '$effort' in $slice.task.md (low|medium|high|xhigh|max)" ;; esac ;;
+  codex)
+    case $effort in low|medium|high|xhigh) ;; *) die "bad effort '$effort' in $slice.task.md (codex: low|medium|high|xhigh)" ;; esac
+    models_file=${HERD_CODEX_MODELS:-$HOME/.config/herd/codex-modelle.txt}
+    [ -f "$models_file" ] || die "codex: $models_file missing — no list of plan models, no start"
+    grep -v '^\s*#' "$models_file" | awk '{print $1}' | grep -qxF "$model" || \
+      die "codex: model '$model' is not in the ChatGPT plan list $models_file — no start, no fallback to the API or another model"
+    codex_rules=${HERD_CODEX_RULES:-$HOME/.config/herd/codex-regeln.md}
+    [ -f "$codex_rules" ] || die "codex: rule block $codex_rules missing — no start"
+    command -v codex >/dev/null 2>&1 || die "codex: codex not on PATH"
+    ;;
+  *) die "bad agent '$agent' in $slice.task.md (claude|codex)" ;;
+esac
+# every OPENAI_* variable that could route Codex to the paid API; unset in the check, the shell and the command
+codex_unset=(OPENAI_API_KEY OPENAI_BASE_URL OPENAI_ORG_ID OPENAI_ORGANIZATION OPENAI_PROJECT_ID CODEX_API_KEY)
+codex_env() { local a=(env); local v; for v in "${codex_unset[@]}"; do a+=(-u "$v"); done; "${a[@]}" "$@"; }
 [ "$(jq -r .allowed <<<"$meta")" = true ] || die "$slice is ${phase:-?} — ${phase:-nothing} -> working is not allowed"
 [ "$(jq '.repos | length' <<<"$meta")" -gt 0 ] || die "$slice.repos missing or empty (one line per repo: repo branch base)"
-if [ "$resume" = 1 ] && [ -z "$sid_old" ]; then
+if [ "$resume" = 1 ] && [ -z "$sid_old" ] && [ "$agent" != codex ]; then
   die "--resume: no session_id recorded for $slice — start it without --resume"
 fi
 
@@ -173,9 +210,57 @@ if [ -n "${HERD_GIT_EMAIL:-}" ]; then
   q=$(printf '%q' "$HERD_GIT_EMAIL"); pre="${pre}export GIT_AUTHOR_EMAIL=$q GIT_COMMITTER_EMAIL=$q; "
 fi
 [ -n "${HERD_SPAWN_ENV:-}" ] && pre="$pre$HERD_SPAWN_ENV; "
+if [ "$agent" = codex ]; then
+  # plan usage only: the login must be the ChatGPT one, checked without any OPENAI_* key in the environment
+  login=$(codex_env codex -c 'forced_login_method="chatgpt"' login status 2>&1 || true)
+  grep -q 'ChatGPT' <<<"$login" || \
+    die "codex: login status is not ChatGPT ('$(head -1 <<<"$login")') — no start, no fallback to the API; log in with 'codex login' (ChatGPT)" 6
+  report=${HERD_REPORT_PANE:-$anchor}
+  if [ "$report" = - ]; then
+    meldung="Keine Meldung (Probelauf) — der Bericht genügt."
+  else
+    meldung="\`herdr agent prompt $report \"HERD $slice: done <PR-Link(s)>\"\` (bzw. \`HERD $slice: blocked: <Grund>\`), genau eine Zeile, nur an diese Pane. Danach als letzte Ausgabe \`TASK_DONE_$slice\`."
+  fi
+  # the rule block goes into the prompt itself: Codex does not read CLAUDE.md and must not skip it
+  pfile="$herd/$slice.codex-prompt.md"
+  {
+    printf '%s\n\n' "$prompt"
+    SLICE=$slice HERD=$herd WTS="$(IFS=' '; echo "${wts[*]}")" MODEL=$model MELDUNG=$meldung \
+      python3 -c 'import os,sys
+t = open(sys.argv[1], encoding="utf-8").read()
+for k, v in (("SLICE", "SLICE"), ("HERD", "HERD"), ("WORKTREES", "WTS"), ("MODEL", "MODEL"), ("MELDUNG", "MELDUNG")):
+    t = t.replace("{{%s}}" % k, os.environ[v])
+sys.stdout.write(t)' "$codex_rules"
+  } > "$pfile.tmp" && mv "$pfile.tmp" "$pfile"
+  # writable roots: worktrees (cwd + --add-dir), their per-worktree git dirs and the shared objects/refs/logs
+  # (Codex keeps every `.git` read-only otherwise, so no commit would work), the herd dir, extra dirs
+  cflags=(-m "$model" -c "model_reasoning_effort=\"$effort\"" -c 'forced_login_method="chatgpt"'
+          -c 'check_for_update_on_startup=false' -c 'sandbox_workspace_write.network_access=true'
+          --approve-for-me -C "$first" --add-dir "$herd")   # --approve-for-me = workspace-write + automatic review
+  for wt in "${wts[@]}"; do
+    cflags+=(-c "projects.\"$wt\".trust_level=\"trusted\"")
+    [ "$wt" = "$first" ] || cflags+=(--add-dir "$wt")
+    gd=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null || true)
+    cd_=$(cd "$wt" && cd "$(git rev-parse --git-common-dir 2>/dev/null || echo .)" && pwd)
+    for d in "$gd" "$cd_/objects" "$cd_/refs" "$cd_/logs"; do [ -n "$d" ] && [ -d "$d" ] && cflags+=(--add-dir "$d"); done
+  done
+  # shellcheck disable=SC2206  # space separated on purpose
+  extra=(${HERD_CODEX_DIRS:-} $(jq -r '.codex_dirs[]?' <<<"$meta"))
+  for d in "${extra[@]}"; do d=${d/#\~/$HOME}; [ -d "$d" ] && cflags+=(--add-dir "$d"); done
+  qflags=$(printf '%q ' "${cflags[@]}")
+  upre="unset ${codex_unset[*]}; "
+  envu=$(printf -- '-u %s ' "${codex_unset[@]}")
+  if [ "$resume" = 1 ]; then
+    rpfile="$herd/$slice.codex-resume.md"
+    printf '%s\n' "$prompt" > "$rpfile"
+    if [ -n "$sid_old" ]; then target=$sid_old; else target=--last; fi
+    cmd="${pre}${upre}env ${envu}codex resume $qflags$(printf '%q' "$target") \"\$(cat $(printf '%q' "$rpfile"))\""
+  else
+    cmd="${pre}${upre}env ${envu}codex $qflags\"\$(cat $(printf '%q' "$pfile"))\""
+  fi
 # --permission-mode auto, not --dangerously-skip-permissions: an orchestrator in auto mode gets the latter
 # blocked as unsafe agent creation. The prompt is argv, so no separate `agent prompt` can race the TUI.
-if [ "$resume" = 1 ]; then
+elif [ "$resume" = 1 ]; then
   cmd="${pre}claude --resume $sid --model $(printf '%q' "$model") --effort $effort --permission-mode auto $(printf '%q' "$prompt")"
 else
   cmd="${pre}claude --session-id $sid --model $(printf '%q' "$model") --effort $effort --permission-mode auto $(printf '%q' "$prompt")"
@@ -232,13 +317,62 @@ fi
 
 note="started"; [ "$resume" = 1 ] && note="resumed session ($mode)"
 [ "$phase" = fix_queued ] && note="$note, fix round"
+if [ "$agent" = codex ] && [ "$mode" != prompt ]; then
+  # Codex picks its own session id: herdr learns it from the codex SessionStart hook; else the newest rollout
+  # file in ~/.codex/sessions whose session_meta names this worktree and that started after this call
+  t0=$(date +%s); wait_s=${HERD_CODEX_SID_WAIT:-90}; found=""; seen=0
+  while [ $(( $(date +%s) - t0 )) -lt "$wait_s" ]; do
+    alist=$(herdr agent list 2>/dev/null || true)
+    jq -e --arg p "$pane" '.result.agents[] | select(.pane_id==$p and .agent=="codex")' <<<"$alist" >/dev/null 2>&1 && seen=1
+    if [ "$seen" = 0 ]; then   # herdr may name it late: a codex process in the worktree counts too
+      for p in /proc/[0-9]*; do
+        [ "$(readlink "$p/cwd" 2>/dev/null)" = "$first" ] && grep -q codex "$p/comm" 2>/dev/null && { seen=1; break; }
+      done
+    fi
+    found=$(jq -r --arg p "$pane" \
+      '.result.agents[] | select(.pane_id==$p and .agent=="codex") | (.agent_session.value // empty)' <<<"$alist" | head -1) || true
+    if [ -z "$found" ]; then
+      found=$(python3 - "$first" "$t0" <<'PY'
+import glob, json, os, sys
+cwd, t0 = sys.argv[1], float(sys.argv[2]) - 5
+best = None
+for f in glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/rollout-*.jsonl")):
+    try:
+        if os.path.getmtime(f) < t0:
+            continue
+        with open(f, encoding="utf-8") as h:
+            meta = json.loads(h.readline()).get("payload") or {}
+    except (OSError, ValueError):
+        continue
+    if meta.get("cwd") == cwd and meta.get("id"):
+        if best is None or os.path.getctime(f) > best[0]:
+            best = (os.path.getctime(f), meta["id"])
+print(best[1] if best else "")
+PY
+)
+    fi
+    [ -n "$found" ] && break
+    sleep 3
+  done
+  if [ "$seen" = 0 ] && [ -z "$found" ]; then
+    # Codex exited at once (bad flag, rejected model, no login): nothing runs, so no working event either
+    why=$(herdr pane read "$pane" --source recent-unwrapped --lines 40 2>/dev/null | grep -i -m1 -E 'error|denied|not (allowed|supported|available)|login' || true)
+    [ "$created" = 1 ] && herdr pane close "$pane" >/dev/null 2>&1 || true
+    die "codex did not start in $pane within ${wait_s}s: ${why:-no codex agent seen} — no fallback" 4
+  fi
+  if [ -n "$found" ]; then sid=$found
+  elif [ "$resume" = 1 ] && [ -n "$sid_old" ]; then sid=$sid_old
+  else sid=""; echo "herd-spawn: codex session id of $slice not seen within ${wait_s}s — a later --resume uses 'codex resume --last' in $first" >&2
+  fi
+fi
+agent_field=(); [ "$agent" = claude ] || agent_field=(--field "agent=$agent")
 if ! "$here/herd-phase" "$herd" "$slice" working --by "${HERD_SPAWN_BY:-orchestrator}" \
     --field "pane=$pane" --field "session_id=$sid" --field "model=$model" --field "effort=$effort" \
-    --field "wt=$wt_json" --note "$note" >/dev/null; then
+    "${agent_field[@]}" --field "wt=$wt_json" --note "$note" >/dev/null; then
   die "$slice runs in $pane but the working event could not be written — fix with herd-phase by hand" 5
 fi
 
 reg=$HOME/.cache/herd-board/${anchor//:/_}.herds
 mkdir -p "${reg%/*}"; grep -qxF "$herd" "$reg" 2>/dev/null || echo "$herd" >> "$reg"
 command -v herd-board >/dev/null 2>&1 && { herd-board --open --anchor "$anchor" >/dev/null 2>&1 || true; }
-echo "$slice $note in $pane (session $sid, $model/$effort)"
+echo "$slice $note in $pane (${agent} session ${sid:-?}, $model/$effort)"
