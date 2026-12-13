@@ -8,7 +8,7 @@ Runs until killed (one tick every HERD_WATCH_INTERVAL s, default 60); it never e
 
 1. Watches every slice whose last phase is `working` (pane from its event, status from `herdr agent list`):
    - reported: `<slice>.out.md` written after the working event, herdr status `idle` or `done`, and no
-     process left in its worktrees (claude and MCP servers excluded) — or the pane closed after the report;
+     process left in its worktrees (claude, opencode and MCP servers excluded) — or the pane closed after the report;
    - blocked: herdr status `blocked`;
    - gone: the pane is neither in `herdr agent list` nor in `herdr pane list`, HERD_WATCH_GRACE s
      (default 180) after the start, without a report (a disturbance the orchestrator must see too).
@@ -75,7 +75,7 @@ def live_view():
 
 
 def procs_in(roots):
-    """Command lines of processes whose cwd lies in one of the worktrees (claude itself and MCP excluded)."""
+    """Command lines of processes whose cwd lies in one of the worktrees (claude itself, opencode and MCP excluded)."""
     roots = [r.rstrip("/") for r in roots if r]
     found = []
     if not roots:
@@ -91,7 +91,7 @@ def procs_in(roots):
         except OSError:
             continue
         first = os.path.basename(args.split(" ")[0]) if args else ""
-        if not args or "claude" in first or re.search(r"mcp|hermes", args) or first in ("bash", "sh", "zsh", "fish"):
+        if not args or "claude" in first or "opencode" in first or re.search(r"mcp|hermes", args) or first in ("bash", "sh", "zsh", "fish"):
             continue
         found.append(args)
     return found

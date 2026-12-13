@@ -49,11 +49,26 @@
 # worker reports (default: the anchor; `-` = no report message). The Codex session id is read from herdr
 # (agent_session, reported by the herdr codex hook) or the newest rollout in ~/.codex/sessions for the worktree;
 # --resume runs `codex resume <id>` (or `codex resume --last` in the worktree when no id was recorded).
+#
+# opencode workers (header `agent: opencode`, interactive TUI): `model:` (default gpt-6.3-astra, provider openai)
+# must be listed in $HERD_OPENCODE_MODELS (default ~/.config/herd/opencode-modelle.txt), `effort:` low|medium|high|
+# xhigh (default medium) becomes the model variant. Plan usage only: the start refuses (exit 6) when any OPENAI_*
+# variable is set or the `openai` entry of ~/.local/share/opencode/auth.json is not of type oauth (only that type
+# field is read). opencode runs `--standalone --auto` (private server, permissions auto-approved — no sandbox like
+# Codex's, the rule block is the only fence) under `env -u OPENAI_API_KEY …`; a pane shell that still has an
+# OPENAI_* variable refuses. Model and variant go in via OPENCODE_CONFIG_CONTENT and a seeded model.json in the
+# slice's own TUI state (XDG_STATE_HOME=$HERD_OPENCODE_STATE/<herd>/<slice>, default ~/.local/state/herd-opencode):
+# the TUI has no -m, ignores the config variant and would take the variant and recent model of the shared state
+# (measured 13.12.). OPENCODE_DISABLE_AUTOUPDATE=1. The prompt (<herd>/<slice>.opencode-prompt.md) carries the rule
+# block $HERD_OPENCODE_RULES (default: the Codex block ~/.config/herd/codex-regeln.md). The session id comes from
+# herdr (agent_session) or the newest `opencode session list` entry for the worktree; --resume runs
+# `opencode --session <id>` (or `--continue` in the worktree when none was recorded). HERD_REPORT_PANE and
+# HERD_CODEX_SID_WAIT apply as for Codex.
 set -euo pipefail
 
 here=$(dirname "$(realpath "$0")")
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
-die() { echo "herd-spawn: $*" >&2; exit "${2:-1}"; }
+die() { echo "herd-spawn: $1" >&2; exit "${2:-1}"; }
 
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
@@ -91,6 +106,8 @@ agent = (hdr.get("agent") or "claude").strip().lower()
 if agent == "codex":
     out = {"agent": agent, "model": hdr.get("model") or "gpt-6.1-sol", "effort": hdr.get("effort") or "medium",
            "codex_dirs": [d.strip() for d in (hdr.get("codex_dirs") or "").split(",") if d.strip()]}
+elif agent == "opencode":
+    out = {"agent": agent, "model": hdr.get("model") or "gpt-6.3-astra", "effort": hdr.get("effort") or "medium"}
 else:
     out = {"agent": agent, "model": hdr.get("model") or "claude-opus-5-5", "effort": hdr.get("effort") or "high"}
 try:
@@ -133,14 +150,24 @@ case $agent in
     [ -f "$codex_rules" ] || die "codex: rule block $codex_rules missing — no start"
     command -v codex >/dev/null 2>&1 || die "codex: codex not on PATH"
     ;;
-  *) die "bad agent '$agent' in $slice.task.md (claude|codex)" ;;
+  opencode)
+    case $effort in low|medium|high|xhigh) ;; *) die "bad effort '$effort' in $slice.task.md (opencode: low|medium|high|xhigh)" ;; esac
+    models_file=${HERD_OPENCODE_MODELS:-$HOME/.config/herd/opencode-modelle.txt}
+    [ -f "$models_file" ] || die "opencode: $models_file missing — no list of plan models, no start"
+    grep -v '^\s*#' "$models_file" | awk '{print $1}' | grep -qxF "$model" || \
+      die "opencode: model '$model' is not in the ChatGPT plan list $models_file — no start, no fallback to the API or another model"
+    codex_rules=${HERD_OPENCODE_RULES:-$HOME/.config/herd/codex-regeln.md}
+    [ -f "$codex_rules" ] || die "opencode: rule block $codex_rules missing — no start"
+    command -v opencode >/dev/null 2>&1 || die "opencode: opencode not on PATH"
+    ;;
+  *) die "bad agent '$agent' in $slice.task.md (claude|codex|opencode)" ;;
 esac
 # every OPENAI_* variable that could route Codex to the paid API; unset in the check, the shell and the command
 codex_unset=(OPENAI_API_KEY OPENAI_BASE_URL OPENAI_ORG_ID OPENAI_ORGANIZATION OPENAI_PROJECT_ID CODEX_API_KEY)
 codex_env() { local a=(env); local v; for v in "${codex_unset[@]}"; do a+=(-u "$v"); done; "${a[@]}" "$@"; }
 [ "$(jq -r .allowed <<<"$meta")" = true ] || die "$slice is ${phase:-?} — ${phase:-nothing} -> working is not allowed"
 [ "$(jq '.repos | length' <<<"$meta")" -gt 0 ] || die "$slice.repos missing or empty (one line per repo: repo branch base)"
-if [ "$resume" = 1 ] && [ -z "$sid_old" ] && [ "$agent" != codex ]; then
+if [ "$resume" = 1 ] && [ -z "$sid_old" ] && [ "$agent" = claude ]; then
   die "--resume: no session_id recorded for $slice — start it without --resume"
 fi
 
@@ -215,16 +242,33 @@ if [ "$agent" = codex ]; then
   login=$(codex_env codex -c 'forced_login_method="chatgpt"' login status 2>&1 || true)
   grep -q 'ChatGPT' <<<"$login" || \
     die "codex: login status is not ChatGPT ('$(head -1 <<<"$login")') — no start, no fallback to the API; log in with 'codex login' (ChatGPT)" 6
+elif [ "$agent" = opencode ]; then
+  # plan usage only: no OPENAI_* in sight and the openai login is the ChatGPT OAuth one (only its type is read)
+  oc_vars=$(compgen -e | grep '^OPENAI_' | tr '\n' ' ' || true)
+  [ -z "$oc_vars" ] || \
+    die "opencode: OPENAI_* is set (${oc_vars% }) — no start, no fallback to the API; unset it and start again" 6
+  oc_auth=${XDG_DATA_HOME:-$HOME/.local/share}/opencode/auth.json
+  oc_type=$(python3 -c 'import json,sys
+try:
+    e = json.load(open(sys.argv[1], encoding="utf-8")).get("openai")
+    print(e.get("type", "") if isinstance(e, dict) else "")
+except Exception:
+    print("")' "$oc_auth")
+  [ "$oc_type" = oauth ] || \
+    die "opencode: the openai login in $oc_auth is '${oc_type:-missing}', not oauth (ChatGPT plan) — no start, no fallback to the API; log in with 'opencode auth' (ChatGPT)" 6
+fi
+if [ "$agent" = codex ] || [ "$agent" = opencode ]; then
   report=${HERD_REPORT_PANE:-$anchor}
   if [ "$report" = - ]; then
     meldung="Keine Meldung (Probelauf) — der Bericht genügt."
   else
     meldung="\`herdr agent prompt $report \"HERD $slice: done <PR-Link(s)>\"\` (bzw. \`HERD $slice: blocked: <Grund>\`), genau eine Zeile, nur an diese Pane. Danach als letzte Ausgabe \`TASK_DONE_$slice\`."
   fi
-  # the rule block goes into the prompt itself: Codex does not read CLAUDE.md and must not skip it
-  pfile="$herd/$slice.codex-prompt.md"
+  # the rule block goes into the prompt itself: Codex and opencode do not read CLAUDE.md and must not skip it
+  pfile="$herd/$slice.$agent-prompt.md"
   {
     printf '%s\n\n' "$prompt"
+    [ "$agent" = codex ] || printf '%s\n\n' "Du läufst als opencode-Worker ($model über den ChatGPT-Plan). Die folgenden Regeln gelten für dich wörtlich; wo sie Codex nennen, bist du gemeint, und ~/.local/share/opencode/auth.json zählt wie ~/.codex/auth.json. Es gibt keine Sandbox: was die Regeln verbieten, tust du nicht, auch wenn es technisch ginge."
     SLICE=$slice HERD=$herd WTS="$(IFS=' '; echo "${wts[*]}")" MODEL=$model MELDUNG=$meldung \
       python3 -c 'import os,sys
 t = open(sys.argv[1], encoding="utf-8").read()
@@ -232,6 +276,32 @@ for k, v in (("SLICE", "SLICE"), ("HERD", "HERD"), ("WORKTREES", "WTS"), ("MODEL
     t = t.replace("{{%s}}" % k, os.environ[v])
 sys.stdout.write(t)' "$codex_rules"
   } > "$pfile.tmp" && mv "$pfile.tmp" "$pfile"
+fi
+if [ "$agent" = opencode ]; then
+  # model + variant via config (the TUI has no -m); --standalone: a private server in this environment, not the
+  # shared background service; the guard refuses when the pane shell still carries an OPENAI_* variable
+  oc_cfg=$(jq -cn --arg m "openai/$model" --arg v "$effort" '{model: $m, agent: {build: {model: $m, variant: $v}}}')
+  upre="unset ${codex_unset[*]}; "
+  envu=$(printf -- '-u %s ' "${codex_unset[@]}")
+  # own TUI state per slice: the shared ~/.local/state/opencode/model.json keeps a variant per model (and recent
+  # models) that beats the config — measured 13.12.: effort low ran as the stored `high`, with empty state as `default`
+  oc_state=${HERD_OPENCODE_STATE:-$HOME/.local/state/herd-opencode}/$(basename "$herd")/$slice
+  # the TUI ignores agent.build.variant and takes the variant from its state: seed it (the dir is this slice's own)
+  mkdir -p "$oc_state/opencode"
+  jq -n --arg m "$model" --arg v "$effort" \
+    '{recent: [{providerID: "openai", modelID: $m}], favorite: [], variant: {("openai/" + $m): $v}}' \
+    > "$oc_state/opencode/model.json"
+  oc_env="OPENCODE_CONFIG_CONTENT=$(printf '%q' "$oc_cfg") OPENCODE_DISABLE_AUTOUPDATE=1 XDG_STATE_HOME=$(printf '%q' "$oc_state")"
+  if [ "$resume" = 1 ]; then
+    rpfile="$herd/$slice.opencode-resume.md"
+    printf '%s\n' "$prompt" > "$rpfile"
+    if [ -n "$sid_old" ]; then target="--session $(printf '%q' "$sid_old")"; else target=--continue; fi
+    oc_args="--standalone --auto $target --prompt \"\$(cat $(printf '%q' "$rpfile"))\""
+  else
+    oc_args="--standalone --auto --prompt \"\$(cat $(printf '%q' "$pfile"))\""
+  fi
+  cmd="${pre}${upre}if env | grep -q '^OPENAI_'; then echo 'herd-spawn error: OPENAI_* still set in this shell — opencode not started'; else env ${envu}${oc_env} opencode $oc_args; fi"
+elif [ "$agent" = codex ]; then
   # writable roots: worktrees (cwd + --add-dir), their per-worktree git dirs and the shared objects/refs/logs
   # (Codex keeps every `.git` read-only otherwise, so no commit would work), the herd dir, extra dirs
   cflags=(-m "$model" -c "model_reasoning_effort=\"$effort\"" -c 'forced_login_method="chatgpt"'
@@ -317,21 +387,27 @@ fi
 
 note="started"; [ "$resume" = 1 ] && note="resumed session ($mode)"
 [ "$phase" = fix_queued ] && note="$note, fix round"
-if [ "$agent" = codex ] && [ "$mode" != prompt ]; then
-  # Codex picks its own session id: herdr learns it from the codex SessionStart hook; else the newest rollout
-  # file in ~/.codex/sessions whose session_meta names this worktree and that started after this call
+if [ "$agent" != claude ] && [ "$mode" != prompt ]; then
+  # Codex and opencode pick their own session id: herdr learns it from their herdr hook/plugin; for Codex else the
+  # newest rollout file in ~/.codex/sessions whose session_meta names this worktree and that started after this call
   t0=$(date +%s); wait_s=${HERD_CODEX_SID_WAIT:-90}; found=""; seen=0
   while [ $(( $(date +%s) - t0 )) -lt "$wait_s" ]; do
     alist=$(herdr agent list 2>/dev/null || true)
-    jq -e --arg p "$pane" '.result.agents[] | select(.pane_id==$p and .agent=="codex")' <<<"$alist" >/dev/null 2>&1 && seen=1
-    if [ "$seen" = 0 ]; then   # herdr may name it late: a codex process in the worktree counts too
+    jq -e --arg p "$pane" --arg a "$agent" '.result.agents[] | select(.pane_id==$p and .agent==$a)' <<<"$alist" >/dev/null 2>&1 && seen=1
+    if [ "$seen" = 0 ]; then   # herdr may name it late: an agent process in the worktree counts too
       for p in /proc/[0-9]*; do
-        [ "$(readlink "$p/cwd" 2>/dev/null)" = "$first" ] && grep -q codex "$p/comm" 2>/dev/null && { seen=1; break; }
+        [ "$(readlink "$p/cwd" 2>/dev/null)" = "$first" ] && grep -q "$agent" "$p/comm" 2>/dev/null && { seen=1; break; }
       done
     fi
-    found=$(jq -r --arg p "$pane" \
-      '.result.agents[] | select(.pane_id==$p and .agent=="codex") | (.agent_session.value // empty)' <<<"$alist" | head -1) || true
-    if [ -z "$found" ]; then
+    found=$(jq -r --arg p "$pane" --arg a "$agent" \
+      '.result.agents[] | select(.pane_id==$p and .agent==$a) | (.agent_session.value // empty)' <<<"$alist" | head -1) || true
+    if [ -z "$found" ] && [ "$agent" = opencode ] && [ "$seen" = 1 ]; then
+      # the herdr opencode plugin does not report a session id: ask opencode for the newest session in the worktree
+      found=$( (cd "$first" && codex_env OPENCODE_DISABLE_AUTOUPDATE=1 timeout 30 opencode session list --standalone \
+        --format json -n 5 2>/dev/null) | jq -r --arg d "$first" --argjson t "$(( (t0 - 5) * 1000 ))" \
+        '[.[]? | select(.directory==$d and .created>=$t)] | max_by(.created) | .id // empty' 2>/dev/null) || true
+    fi
+    if [ -z "$found" ] && [ "$agent" = codex ]; then
       found=$(python3 - "$first" "$t0" <<'PY'
 import glob, json, os, sys
 cwd, t0 = sys.argv[1], float(sys.argv[2]) - 5
@@ -355,14 +431,14 @@ PY
     sleep 3
   done
   if [ "$seen" = 0 ] && [ -z "$found" ]; then
-    # Codex exited at once (bad flag, rejected model, no login): nothing runs, so no working event either
+    # the agent exited at once (bad flag, rejected model, no login): nothing runs, so no working event either
     why=$(herdr pane read "$pane" --source recent-unwrapped --lines 40 2>/dev/null | grep -i -m1 -E 'error|denied|not (allowed|supported|available)|login' || true)
     [ "$created" = 1 ] && herdr pane close "$pane" >/dev/null 2>&1 || true
-    die "codex did not start in $pane within ${wait_s}s: ${why:-no codex agent seen} — no fallback" 4
+    die "$agent did not start in $pane within ${wait_s}s: ${why:-no $agent agent seen} — no fallback" 4
   fi
   if [ -n "$found" ]; then sid=$found
   elif [ "$resume" = 1 ] && [ -n "$sid_old" ]; then sid=$sid_old
-  else sid=""; echo "herd-spawn: codex session id of $slice not seen within ${wait_s}s — a later --resume uses 'codex resume --last' in $first" >&2
+  else sid=""; echo "herd-spawn: $agent session id of $slice not seen within ${wait_s}s — a later --resume continues the last session in $first" >&2
   fi
 fi
 agent_field=(); [ "$agent" = claude ] || agent_field=(--field "agent=$agent")
