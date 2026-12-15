@@ -50,6 +50,10 @@
 # (agent_session, reported by the herdr codex hook) or the newest rollout in ~/.codex/sessions for the worktree;
 # --resume runs `codex resume <id>` (or `codex resume --last` in the worktree when no id was recorded).
 #
+# OpenAI limit: while the file $HERD_OPENAI_LIMIT (default ~/.config/herd/openai-limit) exists, a NEW start of an
+# opencode/Codex slice runs as Claude Sonnet medium; when the slice's last event (fix_queued or queued) carries
+# `neu_als=claude`, even --resume starts a NEW Claude Sonnet session in the same worktrees instead of resuming.
+#
 # opencode workers (header `agent: opencode`, interactive TUI): `model:` (default gpt-6.3-astra, provider openai)
 # must be listed in $HERD_OPENCODE_MODELS (default ~/.config/herd/opencode-modelle.txt), `effort:` low|medium|high|
 # xhigh (default medium) becomes the model variant. Plan usage only: the start refuses (exit 6) when any OPENAI_*
@@ -103,6 +107,21 @@ import herd_events as he
 herd, s, resume = sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 hdr = he.task_header(herd, s)
 agent = (hdr.get("agent") or "claude").strip().lower()
+st = he.state(herd)
+cur = st.get(s)
+# 15.12.: `neu_als=claude` am letzten Ereignis (fix_queued/queued, geschrieben von fahrplan/openai-limit-pruefen.sh, wenn
+# ein opencode/Codex-Worker am OpenAI-Limit hängt): statt die Sitzung fortzusetzen, eine NEUE Claude-Sitzung (Sonnet
+# medium) im selben Worktree starten. Zweig, Worktree und PR bleiben; die alte Pane hat der Aufrufer geschlossen.
+neu = bool(cur) and cur["phase"] in ("fix_queued", "queued") and str(cur.get("neu_als") or "").lower() == "claude"
+if neu:
+    resume = False
+    agent, hdr = "claude", {**hdr, "model": "claude-sonnet-5-5", "effort": "medium"}
+# 15.12. (Satie): ist das Wochenlimit des OpenAI-Plans erreicht, starten neue opencode/Codex-Slices als Claude Sonnet.
+# Schalter: Datei $HERD_OPENAI_LIMIT (Standard ~/.config/herd/openai-limit) existiert. Fortsetzungen bleiben beim Agenten,
+# der die Sitzung hat (eine opencode-Sitzung lässt sich nicht in Claude fortsetzen).
+limit_flag = os.environ.get("HERD_OPENAI_LIMIT") or os.path.expanduser("~/.config/herd/openai-limit")
+if agent in ("codex", "opencode") and not resume and os.path.exists(limit_flag):
+    agent, hdr = "claude", {**hdr, "model": "claude-sonnet-5-5", "effort": "medium"}
 if agent == "codex":
     out = {"agent": agent, "model": hdr.get("model") or "gpt-6.1-sol", "effort": hdr.get("effort") or "medium",
            "codex_dirs": [d.strip() for d in (hdr.get("codex_dirs") or "").split(",") if d.strip()]}
@@ -114,8 +133,7 @@ try:
     out["repos"] = he.repos(herd, s)
 except ValueError as e:
     out["error"] = str(e)
-st = he.state(herd)
-cur = st.get(s)
+out["neu"] = neu
 out["phase"] = cur["phase"] if cur else ""
 out["allowed"] = "working" in he.TRANSITIONS.get(cur["phase"] if cur else None, set())
 out["befunde_file"] = cur.get("befunde_file", "") if cur else ""
@@ -135,6 +153,8 @@ model=$(jq -r .model <<<"$meta"); effort=$(jq -r .effort <<<"$meta")
 phase=$(jq -r .phase <<<"$meta"); befunde=$(jq -r .befunde_file <<<"$meta")
 sid_old=$(jq -r .session_id <<<"$meta"); last_pane=$(jq -r .last_pane <<<"$meta")
 agent=$(jq -r .agent <<<"$meta")
+neu=$(jq -r '.neu // false' <<<"$meta")
+[ "$neu" = true ] && resume=0   # neu_als=claude: new Claude session in the same worktree, never a resume
 model_re='^[][A-Za-z0-9._:@-]+$'   # e.g. claude-opus-5-5, claude-opus-5-5[1m]
 [[ $model =~ $model_re ]] || die "bad model '$model' in $slice.task.md"
 case $agent in
@@ -222,7 +242,10 @@ else
   prompt="You are worker $slice of herd $name."
   [ -n "$rules" ] && prompt="$prompt Read $rules first, then your task $task, and work through it." \
                   || prompt="$prompt Read your task $task and work through it."
-  if [ "$phase" = fix_queued ] && [ -n "$befunde" ]; then
+  if [ "$neu" = true ]; then
+    [ -n "$befunde" ] && case $befunde in /*) ;; *) befunde="$herd/$befunde" ;; esac
+    prompt="$prompt Another agent worked on this slice before you and stopped at its usage limit: continue from the state in your worktrees ($(IFS=' '; echo "${wts[*]}")) — keep its commits, branch and PR.${befunde:+ Read $befunde first.}"
+  elif [ "$phase" = fix_queued ] && [ -n "$befunde" ]; then
     case $befunde in /*) ;; *) befunde="$herd/$befunde" ;; esac
     prompt="$prompt This is a fix round: the review findings are in $befunde."
   fi
@@ -387,6 +410,7 @@ fi
 
 note="started"; [ "$resume" = 1 ] && note="resumed session ($mode)"
 [ "$phase" = fix_queued ] && note="$note, fix round"
+[ "$neu" = true ] && note="$note, new Claude session after OpenAI limit (neu_als=claude)"
 if [ "$agent" != claude ] && [ "$mode" != prompt ]; then
   # Codex and opencode pick their own session id: herdr learns it from their herdr hook/plugin; for Codex else the
   # newest rollout file in ~/.codex/sessions whose session_meta names this worktree and that started after this call
