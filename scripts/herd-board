@@ -18,12 +18,17 @@ Lanes, top to bottom, each drawn only when non-empty:
   3. Chains & runs  active systemd user units merge-* (» slice it is at, since, failed count from
                     <herd>/<unit>.log and .gescheitert), gv-runde-* and recalc-* (▸ since)
   4. Ready to merge one row per package with a PR: ◇ accepted (+ why the review waits), … review running
-                    (round n/3), ✓ rev'd ✓ + "merge word ✓" or ⏸ "waiting for the merge word" (from <herd>/GO.md),
+                    (round n/3), ✓ rev'd ✓ + "merge word ✓" or ⏸ "waiting for the merge word" (from <herd>/GO.md,
+                    or the --slices list of a running merge train with --go),
                     ✓ rev'd waiting for a partner or base, ⟳ grey "main moved — chain re-probes" (routine),
                     ✕ red merge conflict (last reprobe-<slice>.log verdict KONFLIKT), ⟳ stale (PR head moved), ! findings
   5. Result, no PR  review_ok without a PR (measurement, draft, analysis on eval/*), grey
   6. Merged today   by repo since midnight Europe/Berlin, from `merged` events plus the GitHub search (HERD_BOARD_ORG)
-Under the header: the current wave (largest N in the last GO.md line naming "Welle N"), counts of working / fix
+Every lane title carries its true number of entries, "Queue (4)", also when a tight panel shows fewer.
+Under the header: the running merge train (a systemd unit running herd-zug: "merge train until Fri 11:00Z", --until
+of the unit else <herd>/waechter.bis; merges are listed under Merged today, the train is not repeated under Chains &
+runs), else the
+current wave (largest N in the last GO.md line naming "Welle N", only when that line is < 24 h old), counts of working / fix
 rounds queued / review, and why nothing starts when slices wait and none works (memory < N GB, slots full, ...).
 A subagent registration whose transcript has not moved for AGENT_DEAD_MIN (120 min) is removed.
 Each slice row ends dim with age and model·effort from its working event (O·hi = Opus/high). ⇄ marks a file
@@ -71,6 +76,17 @@ CACHE = os.path.expanduser("~/.cache/herd-board")
 IDLE_CLOSE_MIN = 5      # nothing to show for this long -> the panel closes itself
 AGENT_DONE_KEEP_MIN = 2  # a finished subagent stays visible this long
 START_GRACE_S = 180     # a fresh `working` event whose pane herdr does not list yet is "starting", not "gone"
+# 15.12.: Ein Board, das herdr nach einem Neustart selbst wieder startet, erbt die Umgebung der Claude-Sitzung nicht
+# (Sprache, Orgs, Repo-Kürzel fielen auf Englisch und leer zurück). Fehlende HERD_BOARD_*-Werte kommen deshalb aus
+# ~/.config/herd/board.env (Zeilen KEY=wert); gesetzte Umgebungsvariablen gewinnen.
+try:
+    with open(os.path.expanduser("~/.config/herd/board.env")) as _f:
+        for _z in _f:
+            _k, _, _v = _z.strip().partition("=")
+            if _k.startswith("HERD_BOARD") and _v and not os.environ.get(_k):
+                os.environ[_k] = _v
+except OSError:
+    pass
 ORGS = [o.strip() for o in os.environ.get("HERD_BOARD_ORG", "").split(",") if o.strip()]
 ORG = ORGS[0] if ORGS else ""
 REPOS = dict(p.strip().split("=", 1) for p in os.environ.get("HERD_BOARD_REPOS", "").split(",") if "=" in p)
@@ -90,6 +106,8 @@ STRINGS = {
            "still": "still", "needs_answer": "needs an answer", "ended": "ended without a report", "missing": "missing:",
            "blocked": "blocked", "since": "since", "signed": "rev'd",
            "in_review": "in review", "no_review": "no review yet", "merged": "Merged today ", "more": "more",
+           "c_K": "worker needed", "c_W": "word missing", "c_R": "review", "c_A": "review due",
+           "c_P": "re-probe", "c_S": "stale", "c_B": "partner/base", "c_M": "on train",
            "idle": "nothing running", "paused": "paused (memory), resumes as no. {pos}",
            "waiting": "waiting, starts as no. {pos}",
            "read": "reads {f}", "edit": "edits {f}", "write": "writes {f}", "grep": "searches “{p}”",
@@ -111,9 +129,9 @@ STRINGS = {
            "lane_nopr": "Result, no PR", "nopr": "reviewed, no PR", "lane_runs": "Chains & runs",
            "main_routine": "main moved — chain re-probes", "main_due": "main moved — re-probe due",
            "conflict": "merge conflict — worker needed", "go_ok": "merge word ✓",
-           "go_wait": "⏸ waiting for the merge word", "wave": "Wave {n}", "n_work": "{n} working",
+           "go_wait": "⏸ waiting for the merge word", "wave": "Wave {n}", "zug": "merge train until {d}", "zug_open": "merge train running", "wd": "Mon Tue Wed Thu Fri Sat Sun", "n_work": "{n} working",
            "n_fix": "{n} fix rounds queued", "n_queue": "{n} queued", "n_review": "{n} review",
-           "idle_why": "nothing starts: {why}", "mem_lt": "memory < {g} GB", "slots_full": "slots full",
+           "w_off": "⚠ watchdog off since {t} — {n} open", "idle_why": "nothing starts: {why}", "mem_lt": "memory < {g} GB", "slots_full": "slots full",
            "base_open": "bases not accepted", "chain_at": "at {s}", "chain_last": "waiting (last {s})",
            "unit_since": "since {t}", "failed_n": "{n} failed",
            "dur_min": "{m} min", "dur_h": "{h} h {m:02d}", "u_wave": "Merge wave {n}", "u_merge": "Merge {n}",
@@ -137,6 +155,8 @@ STRINGS = {
            "still": "still", "needs_answer": "braucht Antwort", "ended": "beendet ohne Bericht", "missing": "fehlt:",
            "blocked": "blockiert", "since": "seit", "signed": "rev'd",
            "in_review": "in Prüfung", "no_review": "noch ohne Review", "merged": "Heute gemergt ", "more": "weitere",
+           "c_K": "Worker nötig", "c_W": "Wort fehlt", "c_R": "Review", "c_A": "Review wartet",
+           "c_P": "Nachprüfung", "c_S": "veraltet", "c_B": "Partner/Basis", "c_M": "fährt",
            "idle": "nichts läuft", "paused": "pausiert (Speicher), geht als {pos}. weiter",
            "waiting": "wartet, startet als {pos}.",
            "read": "liest {f}", "edit": "ändert {f}", "write": "schreibt {f}", "grep": "sucht „{p}“",
@@ -146,7 +166,7 @@ STRINGS = {
            "push": "lädt hoch",
            "ram": "GB RAM", "ram_s": "G RAM", "disk": "GB Platte", "disk_s": "G Platte", "input": "Eingabe ",
            "slots": "Plätze {u}/{m} ({k} Review)", "slots_s": "{u}/{m}",
-           "lane_queue": "Warteschlange", "lane_work": "Arbeit",
+           "lane_queue": "Warteschlange", "lane_work": "Arbeitet",
            "lane_ready": "Merge-bereit",
            "checking": "prüfe ich", "starting": "startet", "queued": "startet als {pos}.",
            "fix_queued": "Befunde zurück, startet als {pos}.", "w_slot": "kein Platz frei", "w_mem": "Speicher knapp",
@@ -161,9 +181,9 @@ STRINGS = {
            "lane_nopr": "Ergebnis ohne PR", "nopr": "geprüft, kein PR", "lane_runs": "Ketten und Läufe",
            "main_routine": "main bewegt — Kette prüft neu", "main_due": "main bewegt — Nachprüfung fällig",
            "conflict": "Merge-Konflikt — Worker nötig", "go_ok": "Merge-Wort ✓",
-           "go_wait": "⏸ wartet auf Merge-Wort", "wave": "Welle {n}", "n_work": "{n} arbeiten",
+           "go_wait": "⏸ wartet auf Merge-Wort", "wave": "Welle {n}", "zug": "Merge-Zug bis {d}", "zug_open": "Merge-Zug läuft", "wd": "Mo Di Mi Do Fr Sa So", "n_work": "{n} arbeiten",
            "n_fix": "{n} Fixrunden warten", "n_queue": "{n} in Warteschlange", "n_review": "{n} Review",
-           "idle_why": "startet nichts: {why}", "mem_lt": "Speicher < {g} GB", "slots_full": "Slots voll",
+           "w_off": "⚠ Wächter aus seit {t} — {n} offen", "idle_why": "startet nichts: {why}", "mem_lt": "Speicher < {g} GB", "slots_full": "Slots voll",
            "base_open": "Basen nicht abgenommen", "chain_at": "bei {s}", "chain_last": "wartet (zuletzt {s})",
            "unit_since": "seit {t}", "failed_n": "{n} gescheitert",
            "dur_min": "{m} min", "dur_h": "{h} h {m:02d}", "u_wave": "Merge Welle {n}", "u_merge": "Merge {n}",
@@ -326,8 +346,9 @@ def procs_in(slice_name, extra=()):
             start = os.stat(f"/proc/{pid}").st_mtime
         except OSError:
             continue
-        if "claude" in args.split(" ")[0] or re.search(r"mcp|hermes", args):
-            continue  # Claude itself and its tool servers (playwright-mcp) are not activities
+        first = os.path.basename(args.split(" ")[0])
+        if "claude" in first or "codex" in first or re.search(r"mcp|hermes", args):
+            continue  # Claude, Codex and their tool servers (playwright-mcp) are not activities
         for rank, (pat, words) in enumerate(PROCS):
             if re.search(pat, args):
                 found.append((rank, words, start))
@@ -869,8 +890,28 @@ def merge_word_sentences(herd):
 
 
 def has_merge_word(herd, s):
+    """A merge word for slice s: a GO.md merge sentence names it, or a running merge train (herd-zug unit on this
+    herd with --go) lists it in its --slices file — the train merges only that list, so the list is the word's scope."""
     pat = re.compile(rf"(?<![\w-]){re.escape(s)}(?![\w-])")
-    return any(pat.search(x) for x in merge_word_sentences(herd))
+    return any(pat.search(x) for x in merge_word_sentences(herd)) or s in train_slices(herd)
+
+
+def train_slices(herd):
+    """Slices in the --slices file of every active herd-zug unit on this herd that carries a --go word."""
+    out = set()
+    for u in active_units():
+        cmd = u.get("cmd") or ""
+        m = re.search(r"herd-zug\s+(\S+)", cmd)
+        f = re.search(r"--slices\s+(\S+)", cmd)
+        if not (is_train(u) and m and f and re.search(r"--go\s+\S", cmd)) or \
+                os.path.abspath(m[1]) != os.path.abspath(herd):
+            continue
+        try:
+            with open(f[1], encoding="utf-8") as fh:
+                out.update(w[0] for w in (l.split("#", 1)[0].split() for l in fh) if w)
+        except OSError:
+            pass
+    return out
 
 
 def current_wave(herd):
@@ -880,6 +921,56 @@ def current_wave(herd):
         if ns:
             return max(ns)
     return None
+
+
+WAVE_FRESH_S = 24 * 3600  # 15.12. (Satie): „Welle 2“ stand tagelang veraltet unter dem Kopf
+
+
+def fresh_wave(herd, max_age=WAVE_FRESH_S):
+    """current_wave(), but only when that GO.md line carries a timestamp younger than max_age; else None."""
+    for line in reversed(go_lines(herd)):
+        ns = [int(n) for n in re.findall(r"\bWelle\s+(\d+)", line)]
+        if not ns:
+            continue
+        m = re.match(r"^\W*(\d{4}-\d\d-\d\dT\d\d:\d\d)(?::\d\d)?Z", line)
+        e = ts_epoch(m[1] + ":00") if m else None
+        return max(ns) if e is not None and time.time() - e < max_age else None
+    return None
+
+
+def is_train(u):
+    """A systemd unit that runs the merge train (herd-zug) — shown under the header, not under Chains & runs."""
+    return "herd-zug" in (u.get("cmd") or "")
+
+
+def train_info(herds):
+    """15.12. (Satie): the running merge train for the line under the header: {"until": epoch|None}, None when no
+    train unit runs for one of these herds. until = --until of the unit, else <herd>/waechter.bis."""
+    for u in active_units():
+        if not is_train(u):
+            continue
+        m = re.search(r"herd-zug\s+(\S+)", u["cmd"])
+        herd = os.path.abspath(m[1]) if m else ""
+        if herds and herd not in [os.path.abspath(h) for h in herds]:
+            continue
+        mu = re.search(r"--until\s+(\S+)", u["cmd"])
+        raw = mu[1] if mu else ""
+        if not raw:
+            try:
+                raw = open(os.path.join(herd, "waechter.bis")).readline().strip()
+            except OSError:
+                raw = ""
+        return {"until": ts_epoch(raw.replace("Z", "")) if raw else None}
+    return None
+
+
+def train_label(z):
+    if z.get("until"):
+        g = time.gmtime(z["until"])
+        d = f"{t('wd').split()[g.tm_wday]} {time.strftime('%H:%MZ', g)}" if z["until"] - time.time() < 6 * 86400 \
+            else time.strftime("%d.%m. %H:%MZ", g)
+        return t("zug", d=d)
+    return t("zug_open")
 
 
 def tail_text(path, nbytes=16384):
@@ -1403,6 +1494,8 @@ def unit_rows(herds, states=None):
     rows, vorfahrt = [], []
     for u in active_units():
         name = u["unit"]
+        if is_train(u):
+            continue  # 15.12. (Satie): der Zug steht unter dem Kopf (train_info), nicht noch einmal hier
         try:
             if name == "merge-vorfahrt":
                 vorfahrt.append(u)
@@ -1682,7 +1775,8 @@ def v2_rows(herd, agents, limits, merged_evs, lanes):
                 for r in pr_refs(st[m])]
         tags = tail(*dict.fromkeys(tag(m) for m in members if tag(m)))
         c = clash_of(*members)
-        d = {"clash": c if c.count(",") < 1 else str(c.count(",") + 1)}  # two or more: just the count, rows stay short
+        d = {"prs": refs, "compact_state": "A",
+             "clash": c if c.count(",") < 1 else str(c.count(",") + 1)}  # two or more: just the count, rows stay short
         reviewed = [m for m in members if ph[m] == "review_ok"]
         # a result without a PR (measurement, draft, analysis on an eval/* branch) has nothing to merge: own lane
         if reviewed and all(ph[m] in ("review_ok", "merged") for m in members) and \
@@ -1706,26 +1800,32 @@ def v2_rows(herd, agents, limits, merged_evs, lanes):
                 (f" · {t('word', w=word)}" if DETAIL and go != t("go_ok") else "") + \
                 (" · " + " ".join(refs) if refs else "")
             icon, col = ("⏸", YEL) if go == t("go_wait") else ("✓", BLUE)  # blue, like the numbers under Merged today
+            d["compact_state"] = "W" if go == t("go_wait") else "M"
             lanes["ready"].append((0, name, icon, col, "", text, tags, d))
             continue
         if any(ph[m] == "review_befund" for m in members):
+            d["compact_state"] = "K"
             files = [os.path.basename(str(st[m].get("befunde_file") or "")) for m in members
                      if ph[m] == "review_befund" and st[m].get("befunde_file")]
             row = (0, name, "!", ORANGE, "", t("befund") + (": " + ", ".join(files) if files else ""), tags, d)
         elif conflict:  # the re-probe could not merge onto main: only a worker can resolve it
+            d["compact_state"] = "K"
             row = (0, name, "✕", RED, "", t("conflict") + (" · " + " ".join(refs) if refs else ""), tags,
                    dict(d, bold=True))
         elif any(stale.values()):
             why = next(v for v in stale.values() if v)
             if is_stale_main(why):
+                d["compact_state"] = "P"
                 # main moved under a conflict-free package: routine, the chain re-probes before it merges
                 chain = any(u["unit"].startswith("merge-") and u["unit"] != "merge-vorfahrt" for u in active_units())
                 text = t("main_routine" if chain else "main_due") + (f" · {go}" if go else "") + \
                     (" · " + " ".join(refs) if refs else "")
                 row = (2, name, "⟳", DIM, "", text, tags, dict(d, thin=True))
             else:
+                d["compact_state"] = "S"
                 row = (1, name, "⟳", YEL, "", f"{t('stale')}: {why}", tags, d)
         elif any(ph[m] == "review_running" for m in members):
+            d["compact_state"] = "R"
             # the loop restarts its own counter at 1 on every call: count the rounds from the slice's history
             # instead (findings so far + 1); a review straight after review_ok is the re-probe after a merge
             hist = next((st[m].get("history") or [] for m in members if ph[m] == "review_running"), [])
@@ -1741,6 +1841,7 @@ def v2_rows(herd, agents, limits, merged_evs, lanes):
             text = f"{t('accepted')} · {why}" + (" · " + " ".join(refs) if refs else "")
             row = (3, name, "◇", DIM, "", text, tags, d)
         else:  # reviewed, but a partner is not there yet or the base outside the package is not merged
+            d["compact_state"] = "B"
             why = t("w_partner", x=", ".join(waiting)) if waiting else t("w_base", b=", ".join(ext_bases))
             row = (4, name, "✓", BLUE, "", f"{t('reviewed')} " + " ".join(refs) + " · " + why, tags, d)
         lanes["ready"].append(row)
@@ -1844,12 +1945,69 @@ def v1_rows(herd, agents, lanes):
     look = {"ok": ("✓", BLUE, t("signed")), "alt": ("…", YEL, t("in_review")), "": ("◇", DIM, t("no_review"))}
     for repo, n, s, review in v1_ready_prs(herd, agents):
         icon, col, words = look[review]
-        lanes["ready"].append((10, s, icon, col, "", f"{(repo + ' ') if repo else ''}#{n} {words}", "", {}))
+        lanes["ready"].append((10, s, icon, col, "", f"{(repo + ' ') if repo else ''}#{n} {words}", "",
+                               {"compact_state": {"ok": "M", "alt": "R", "": "A"}[review],
+                                "prs": [f"{repo}#{n}"]}))
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # Drawing
 # ---------------------------------------------------------------------------------------------------------------
+
+# Compact Ready states, in order of attention. S = moved PR head / missing main, B = partner or base missing.
+READY_COMPACT = {"K": ("✕", RED), "W": ("⏸", YEL), "R": ("…", CYAN), "A": ("◇", DIM),
+                 "P": ("⟳", BLUE), "S": ("⟳", YEL), "B": ("○", YEL), "M": ("✓", GREEN)}
+
+
+def text_width(text):
+    """Terminal columns, with the same glyph widths as clip()."""
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+               for c in ANSI.sub("", text))
+
+
+def compact_ready_line(row, w):
+    """Exactly one line: state, ellipsized name, whole PR refs if they leave room for the name."""
+    code = row[7]["compact_state"]
+    icon, col = READY_COMPACT[code]
+    refs = []
+    for ref in row[7].get("prs", []):
+        m = PR_REF.match(str(ref))
+        if m:
+            # one letter per repo: first letter of its short label (acme-api -> a, acme-ui -> u)
+            refs.append(f"{repo_label(REPOS.get(m[1], m[1]))[:1].lower()}{m[2]}")
+    suffix = " ".join(dict.fromkeys(refs))
+    prefix = f"{icon} {code} "
+    room = w - text_width(prefix)
+    if suffix and text_width(suffix) + 1 + min(8, text_width(row[1])) <= room:
+        room -= text_width(suffix) + 1
+    else:
+        suffix = ""
+    name = " ".join(row[1].split())
+    if text_width(name) > room:
+        name = ANSI.sub("", clip(name, max(0, room - 1))) + "…"
+    return clip(f"{col}{icon} {code}{RST} {name}" + (f" {DIM}{suffix}{RST}" if suffix else ""), w)
+
+
+def compact_legend(rows, w):
+    """Only states present in this lane; drop explanations together if the single line is too narrow."""
+    codes = [c for c in READY_COMPACT if any(r[7]["compact_state"] == c for r in rows)]
+    words = [f"{READY_COMPACT[c][0]}{c} {t('c_' + c)}" for c in codes]
+    line = " · ".join(words)
+    if text_width(line) > w:
+        line = " · ".join(f"{READY_COMPACT[c][0]}{c}" for c in codes)
+    if text_width(line) > w:
+        line = "·".join(f"{READY_COMPACT[c][0]}{c}" for c in codes)
+    return f"{DIM}{clip(line, w)}{RST}"
+
+
+def compact_merged(merged, w):
+    """One footer line with the total and per-repo counts, translated like the full footer."""
+    total = sum(len(v) for v in merged.values())
+    parts = [f"{BOLD}{GREEN}{t('merged').strip()} {total}{RST}"]
+    parts += [f"{DIM}{k}{RST} {GREEN}{len(merged[k])}{RST}"
+              for k in sorted(merged, key=lambda k: (-len(merged[k]), k)) if merged[k]]
+    return clip(" · ".join(parts), w)
+
 
 def bar(n, m, width=10, col=""):
     k = max(0, min(width, round(width * n / m))) if m else 0
@@ -2138,12 +2296,13 @@ def ask_lines(w):
     return [fit(head, 1) or head]
 
 
-def wave_lines(w, wave, phases, limits, herd):
+def wave_lines(w, wave, phases, limits, herd, train=None):
     """The line under the header: current wave (GO.md), how many work / wait for a fix round / are in review, and
     — when slices wait but none works — why nothing starts (memory, slots, load, unaccepted bases)."""
     n = lambda ph: len(phases.get(ph, []))
     work, fix, queued, review = n("working"), n("fix_queued"), n("queued"), n("review_running")
-    parts = [f"{BOLD}{t('wave', n=wave)}{RST}"] if wave is not None else []
+    parts = [f"{BOLD}{CYAN}{train_label(train)}{RST}"] if train else \
+        [f"{BOLD}{t('wave', n=wave)}{RST}"] if wave is not None else []
     parts.append(f"{CYAN if work else DIM}{t('n_work', n=work)}{RST}")
     parts += [f"{ORANGE}{t('n_fix', n=fix)}{RST}"] if fix else []
     parts += [f"{YEL}{t('n_queue', n=queued)}{RST}"] if queued else []
@@ -2165,6 +2324,30 @@ def wave_lines(w, wave, phases, limits, herd):
     while len(parts) > 2 and len(ANSI.sub("", sep.join(parts))) > w:
         parts.pop(-2 if (fix or queued) and not work else -1)
     return [sep.join(parts)]
+
+
+# 15.12.: ein Wächter (Watchdog außerhalb dieses Repos) holt herd-watch und den Zug nur bis zum Ende in
+# <herd>/waechter.bis zurück. Liegt es zurück und hat die Herde noch Offenes, steht das rot unter dem Kopf
+# (14.12.: das Ende lief still ab, Zug-Befunde lagen 20 h unbemerkt).
+WAECHTER_OFFEN = ("queued", "fix_queued", "review_befund", "working", "accepted")
+
+
+def waechter_lines(states):
+    out = []
+    for h, st in states.items():
+        try:
+            raw = open(os.path.join(h, "waechter.bis")).readline().strip()
+        except OSError:
+            continue
+        try:
+            end = calendar.timegm(time.strptime(raw, "%Y-%m-%dT%H:%M:%SZ"))
+        except ValueError:
+            continue
+        n = sum(1 for ev in st.values() if ev.get("phase") in WAECHTER_OFFEN)
+        if time.time() > end and n:
+            when = time.strftime("%d.%m. %H:%MZ", time.gmtime(end))
+            out.append(f"{BOLD}{RED}{t('w_off', t=when, n=n)}{RST}" + (f" {DIM}{os.path.basename(h)}{RST}" if len(states) > 1 else ""))
+    return out
 
 
 def render(anchor, given):
@@ -2190,7 +2373,7 @@ def render(anchor, given):
             reviews += sum(1 for ev in st.values() if ev["phase"] == "review_running")
             for s, ev in st.items():
                 phases.setdefault(ev["phase"], []).append((h, s))
-            waves += [n for n in [current_wave(h)] if n is not None]
+            waves += [n for n in [fresh_wave(h)] if n is not None]
         lanes["runs"] = unit_rows(v2, states)
     for h in v1:
         notes.append(f"{DIM}{os.path.basename(h.rstrip('/'))}: {t('v1')}{RST}")
@@ -2199,8 +2382,9 @@ def render(anchor, given):
 
     last = last_human_input(anchor, agents) if anchor else None
     quiet = time.strftime('%H:%M', time.localtime(last)) if last and time.time() - last > 30 * 60 else ""
-    top = [header(w, herds, limits, reviews, quiet)] + ask_lines(w) + \
-        (wave_lines(w, max(waves) if waves else None, phases, limits, v2[0]) if v2 and he else []) + notes
+    top = [header(w, herds, limits, reviews, quiet)] + waechter_lines(states if v2 and he else {}) + ask_lines(w) + \
+        (wave_lines(w, max(waves) if waves else None, phases, limits, v2[0], train_info(v2))
+         if v2 and he else []) + notes
     key = lambda r: (r[0], (r[7] or {}).get("sort", r[1]) if isinstance(r[7], dict) else r[1])
     for k in lanes:
         lanes[k].sort(key=key)
@@ -2209,7 +2393,8 @@ def render(anchor, given):
         return [head_lines(r, w, 1) for r in rows]
 
     def lane_title(k, col):
-        return f"{BOLD}{col}{t('lane_' + k)}{RST}"
+        # 15.12. (Satie): the true number of entries behind every lane title, also when compact mode hides some
+        return f"{BOLD}{col}{t('lane_' + k)}{RST} {DIM}({len(lanes[k])}){RST}"
 
     # merged today (since midnight DAY_TZ): events + the GitHub search, by repo ("api 450 451 · ui 203"), numbers
     # in green, wrapped at whole numbers; a repo's group starts a new line rather than being split when it can
@@ -2254,17 +2439,43 @@ def render(anchor, given):
     def lane(k, col):
         return [lane_title(k, col)] + fit(blocks[k], limit[k] - 1) if blocks[k] else []
 
-    queue = lane("queue", YEL)  # under Working (user 29.10.2026: queue below the working workers)
-    runs = lane("runs", CYAN)   # merge chains and other long runs (systemd user units), under the queue
-    body = []
-    foot = ([""] + lane("ready", GREEN) if blocks["ready"] else []) + \
-        ([""] + lane("nopr", DIM) if blocks["nopr"] else []) + ([""] + merged_lines if merged_lines else [])
+    rows = lanes["work"]
+    legend = []
 
+    def placed():
+        queue = lane("queue", YEL)  # under Working
+        runs = lane("runs", CYAN)
+        foot = ([""] + legend + lane("ready", GREEN) if blocks["ready"] else []) + \
+            ([""] + lane("nopr", DIM) if blocks["nopr"] else []) + ([""] + merged_lines if merged_lines else [])
+        free = avail - len(queue) - (1 if rows and queue else 0) - len(runs) - \
+            (1 if runs and (rows or queue) else 0) - len(foot) - (2 if rows else 0)
+        return queue, runs, foot, free
+
+    queue, runs, foot, free = placed()
+    work_shown = len(rows) if len(rows) <= free else max(0, free - 1)
+    qmin = min(len(lanes["queue"]), 3)
+    qneed = sum(len(b) for b in blocks["queue"][:qmin]) + (1 if len(lanes["queue"]) > qmin else 0)
+    tight = work_shown < min(len(rows), 3) or (blocks["queue"] and limit["queue"] - 1 < qneed) or \
+        (blocks["ready"] and sum(len(b) for b in blocks["ready"]) > limit["ready"] - 1)
+    if tight:
+        # Reserve one heading per worker and the first three queue entries before spending height on Ready.
+        blocks["queue"] = [head_lines(r, w, 0) for r in lanes["queue"]]
+        ready = sorted(lanes["ready"], key=lambda r: (list(READY_COMPACT).index(r[7]["compact_state"]), key(r)))
+        blocks["ready"] = [[compact_ready_line(r, w)] for r in ready]
+        legend = [compact_legend(ready, w)] if ready else []
+        merged_lines = [compact_merged(merged, w)] if any(merged.values()) else []
+        limit = {k: size(k) for k in blocks}
+        if blocks["queue"]:
+            limit["queue"] = 1 + qmin + (1 if len(blocks["queue"]) > qmin else 0)
+        queue, runs, foot, free = placed()
+        for k in ("nopr", "runs", "ready", "queue"):
+            while free < len(rows) and limit[k] > 2:
+                limit[k] -= 1
+                queue, runs, foot, free = placed()
+
+    body = []
     # Working lane, adaptive: the free height is shared evenly — one worker gets a full picture plus its step feed,
     # ten workers get one line each; a blank separator only when every worker has room to spare
-    rows = lanes["work"]
-    free = avail - len(queue) - (1 if rows and queue else 0) - len(runs) - (1 if runs and (rows or queue) else 0) \
-        - len(foot) - (2 if rows else 0)
     if rows:
         body.append("")  # Leerzeile unter dem Kopf, damit er sich absetzt (Satie 26.11.)
         body.append(lane_title("work", CYAN))
@@ -2363,6 +2574,16 @@ def open_panel(anchor, given):
             return json.loads(r.stdout)
         except ValueError:
             return {}
+    # After a VM or herdr restart the old board pane comes back as an empty shell with the board's title: reuse it
+    # (or close it when its terminal is dead) instead of splitting a second board panel next to it (12.12.).
+    panes = set(tab_panes(anchor))
+    listing = herdr("pane", "list").get("result", {}).get("panes", [])
+    for p in listing:
+        if p.get("pane_id") in panes and p.get("pane_id") != anchor and p.get("label") == t("title"):
+            if p.get("revision", 0) >= 1 and herdr("pane", "run", p["pane_id"], "clear; herd-board --anchor " + shlex.quote(anchor) +
+                                                    "".join(" " + shlex.quote(g) for g in given)).get("result"):
+                return
+            herdr("pane", "close", p["pane_id"])
     res = herdr("pane", "split", "--pane", anchor, "--direction", "right", "--ratio", "0.6667",
                 "--cwd", os.getcwd(), "--no-focus")
     new = res.get("result", {}).get("pane", {}).get("pane_id")
@@ -2387,6 +2608,15 @@ def merged_block(lines):
             break
         out.append(l)
     return "\n".join(out)
+
+
+def is_lane(line, k):
+    """A plain-text board line that is the title of lane k: "Queue (3)"."""
+    return re.fullmatch(re.escape(t("lane_" + k)) + r" \(\d+\)", line) is not None
+
+
+def lane_index(lines, k):
+    return next(i for i, l in enumerate(lines) if is_lane(l, k))
 
 
 def selftest():
@@ -2554,7 +2784,7 @@ def selftest():
                 text = "\n".join(strip(out))
                 lines = strip(out)
                 row = lambda s: next((l for l in lines if re.match(rf"^\S+ {re.escape(s)}(\s|$)", l)), "")
-                order = [next((i for i, l in enumerate(lines) if l == t("lane_" + k)), -1)
+                order = [next((i for i, l in enumerate(lines) if is_lane(l, k)), -1)
                          for k in ("queue", "work", "ready")]
                 check(f"[{lang}] all three lanes in order (Working, Queue, Ready)", busy and -1 not in order
                       and order[1] < order[0] < order[2])
@@ -2609,11 +2839,13 @@ def selftest():
             os.environ.update(LINES="16")
             out, busy = render("", [herd, old])
             lines = strip(out)
-            check("small panel: within height, merge word kept, overflow counted",
-                  len(out) <= 15 and any(t("word", w="merge ok-api") in l for l in lines) and any(f" {t('more')}" in l for l in lines))
+            check("small panel: within height, compact legend kept, overflow counted",
+                  len(out) <= 15 and any("✓M" in l for l in lines)
+                  and any(f" {t('more')}" in l for l in lines))
             check("small panel: footer pinned", any(l.startswith(t("merged").strip()) for l in lines[-3:]))
             os.environ.update(LINES="90")
             newer_checks(herd, tmp, heads, sha, iso, now, strip, check)
+            compact_checks(tmp, iso, sha, strip, check)
             ask_checks(herd, tmp, strip, check)
             for s in cases:  # reports written: the v1 footer reads every status file's "pr"
                 open(os.path.join(old, f"{s}.out.md"), "w").write("done\n")
@@ -2688,6 +2920,18 @@ def newer_checks(herd, tmp, heads, sha, iso, now, strip, check):
         "- 2026-11-25T23:20Z „hm“. KEIN ausdrückliches Merge-Wort für ok-ui, Welle 2.\n")
     check("merge word heuristic", has_merge_word(herd, "ok-solo") and not has_merge_word(herd, "st-mv")
           and not has_merge_word(herd, "ok-api") and not has_merge_word(herd, "ok") and current_wave(herd) == 2)
+    # 15.12.: a running merge train with --go covers exactly the slices in its --slices file
+    with open(os.path.join(herd, "merge-z.slices"), "w") as f:
+        f.write("# Zug\nok-api   # api\nst-mv\n")
+    train = f"/x/herd-zug {herd} --slices {herd}/merge-z.slices --go Wort mit Leerzeichen --loop"
+    g["active_units"] = lambda: [{"unit": "merge-z", "since": None, "cmd": train}]
+    covered = has_merge_word(herd, "ok-api") and has_merge_word(herd, "st-mv") and not has_merge_word(herd, "ok-ui")
+    g["active_units"] = lambda: [{"unit": "merge-z", "since": None, "cmd": train.replace(" --go Wort mit Leerzeichen", "")}]
+    no_go = not has_merge_word(herd, "ok-api")
+    g["active_units"] = lambda: [{"unit": "merge-z", "since": None, "cmd": train.replace(herd + " ", herd + "-other ", 1)}]
+    other = not has_merge_word(herd, "ok-api")
+    check("merge word: the --slices list of a running train with --go counts, GO.md names still do; "
+          "not without --go, not for another herd", covered and no_go and other and has_merge_word(herd, "ok-solo"))
     g["active_units"] = lambda: []
     lines = strip(render("", [herd])[0])
     row = lambda s_: next((l for l in lines if re.match(rf"^\S+ {re.escape(s_)}(\s|$)", l)), "")
@@ -2716,7 +2960,7 @@ def newer_checks(herd, tmp, heads, sha, iso, now, strip, check):
     _FILE_CACHE.clear()
     lines = strip(render("", [herd])[0])
     row = lambda s_: next((l for l in lines if re.match(rf"^\S+ {re.escape(s_)}(\s|$)", l)), "")
-    lane_at = lambda k: next((i for i, l in enumerate(lines) if l == t("lane_" + k)), -1)
+    lane_at = lambda k: next((i for i, l in enumerate(lines) if is_lane(l, k)), -1)
     check("result without PR: own grey lane, branch shown, not under Ready to merge",
           lane_at("nopr") > lane_at("ready") > -1 and row("ev-only").startswith("○ ev-only")
           and t("nopr") in row("ev-only") and "eval/ev-only" in row("ev-only")
@@ -2782,8 +3026,27 @@ def newer_checks(herd, tmp, heads, sha, iso, now, strip, check):
     check("slot step: reprobe waits for a test slot", t("step_slot", d="2 min") in block(t("u_wave", n=3)))
     check("durations in plain words", dur(720) == "12 min" and dur(7800) == "2 h 10" and dur(3900) == "1 h 05")
     g["run_procs"] = lambda: []
-    check("wave line: largest N of the last wave line + counts", t("wave", n=5) in lines[1]
+    check("wave line: a wave from a GO line older than 24 h is not shown, the counts are",
+          t("wave", n=5) not in lines[1] and t("n_work", n=0).split()[1] in lines[1])
+    with open(os.path.join(herd, "GO.md"), "a") as f:
+        f.write(f"- {time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(now - 600))} START-Go für Welle 5 und Welle 6.\n")
+    lines = strip(render("", [herd])[0])
+    check("wave line: largest N of a fresh wave line + counts", t("wave", n=6) in lines[1]
           and t("n_work", n=0).split()[1] in lines[1])
+    # 15.12. (Satie): a running merge train replaces the wave label and is not repeated under Chains & runs
+    until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 2 * 86400))
+    units_before = g["active_units"]
+    g["active_units"] = lambda: units_before() + [{"unit": "merge-bauplan9", "since": now - 600,
+        "cmd": f"/x/herd-zug {herd} --slices {herd}/z.slices --go Wort mit Leerzeichen --loop --until {until} --halt h"}]
+    with open(os.path.join(herd, "herd.events.jsonl"), "a") as f:
+        f.write(json.dumps({"ts": iso(60), "slice": "zug-heute", "phase": "merged", "by": "merge"}) + "\n")
+    lines = strip(render("", [herd])[0])
+    want = t("zug", d=f"{t('wd').split()[time.gmtime(now + 2 * 86400).tm_wday]} "
+                      f"{time.strftime('%H:%MZ', time.gmtime(now + 2 * 86400))}")
+    check("train under the header instead of the wave, no merged count (Merged today lists them); "
+          "not under Chains & runs", want in lines[1] and t("wave", n=6) not in lines[1]
+          and not re.search(r"merged today|gemergt heute", lines[1]) and not any("bauplan9" in l for l in lines))
+    g["active_units"] = units_before
     wl = lambda lim, ph: ANSI.sub("", wave_lines(200, 5, ph, lim, herd)[0])
     q = {"queued": [(herd, "q-one")]}
     check("idle reason: memory threshold, slots full; none while a worker runs",
@@ -2813,6 +3076,121 @@ def newer_checks(herd, tmp, heads, sha, iso, now, strip, check):
     check("merged today: title alone, repos flow from column 0", re.search(r"\bapp 5\b", ml) is not None
           and "lib 41" in ml and "·" in ml and ml.split("\n")[0].strip() == f"{t('merged').strip()} (2)")
     g["active_units"] = lambda: []
+
+
+def compact_checks(tmp, iso, sha, strip, check):
+    """A 38×34 panel: fifteen ready packages, two workers, three queued slices and a busy merge day."""
+    g = globals()
+    saved = {k: g[k] for k in ("merged_today", "LANG", "DETAIL")}
+    env = {k: os.environ.get(k) for k in ("COLUMNS", "LINES")}
+    herd = os.path.join(tmp, "herd-compact")
+    os.makedirs(herd)
+    names = [f"ready-{i:02d}-long-slice-name" for i in range(15)]
+    events = []
+    for i, name in enumerate(names):
+        events.append({"ts": iso(600), "slice": name, "phase": "review_ok",
+                       "prs": [f"acme-api#{656 + i}@{sha('b')}", f"acme-ui#{346 + i}@{sha('d')}"],
+                       "main": [f"acme-api@{sha('c')}", f"acme-ui@{sha('e')}"]})
+        open(os.path.join(herd, name + ".repos"), "w").write(f"acme-api feat/{name} origin/main\n")
+    events += [{"ts": iso(5), "slice": f"worker-{i}", "phase": "working", "since": iso(5)} for i in range(2)]
+    events += [{"ts": iso(600), "slice": f"queued-{i}", "phase": "queued", "pos": i + 1} for i in range(3)]
+    open(os.path.join(herd, "GO.md"), "w").write(f"MERGE-Wort für {names[-1]}.\n")
+
+    def write_events():
+        with open(he.path(herd), "w") as f:
+            for ev in events:
+                f.write(json.dumps(ev) + "\n")
+
+    def lane_rows(lines, lane):
+        start = lane_index(lines, lane) + 1
+        end = next((i for i in range(start, len(lines)) if not lines[i]), len(lines))
+        return lines[start:end]
+
+    try:
+        g["merged_today"] = lambda: {"acme-ui": list(range(1, 28)), "acme-api": list(range(1, 7))}
+        write_events()
+        for lang in ("de", "en"):
+            g["LANG"] = lang
+            for detail in (False, True):
+                g["DETAIL"] = detail
+                os.environ.update(COLUMNS="38", LINES="34")
+                out, busy = render("", [herd])
+                lines = strip(out)
+                ready = lane_rows(lines, "ready")
+                label = f"[{lang}, detail={detail}] compact"
+                check(label + ": all workers and first three queue entries visible",
+                      busy and len(out) <= 33 and all(any(l.startswith(f"● worker-{i}") for l in lines) for i in range(2))
+                      and all(any(l.startswith(f"◌ queued-{i}") for l in lane_rows(lines, "queue")) for i in range(3)))
+                check(label + ": fifteen ready entries, one line each, ellipsis and short PRs within width",
+                      len(ready) == 15 and all(text_width(l) <= 37 for l in ready)
+                      and all(re.match(r"^[⏸✓] [WM] .+… a[0-9]+ u[0-9]+$", l) for l in ready))
+                legend = lines[lane_index(lines, "ready") - 1]
+                check(label + ": only present states in dim legend; waiting before mergeable",
+                      "⏸W" in legend and "✓M" in legend and "…R" not in legend
+                      and (not _C or out[lane_index(lines, "ready") - 1].startswith(DIM))
+                      and ready[0].startswith("⏸ W") and ready[-1].startswith("✓ M"))
+                check(label + ": merged counts on one line",
+                      merged_block(lines) == f"{t('merged').strip()} 33 · ui 27 · api 6")
+            os.environ.update(COLUMNS="60", LINES="60")
+            lines = strip(render("", [herd])[0])
+            check(f"[{lang}] roomy panel keeps full rows and full merged footer",
+                  not any("⏸W" in l for l in lines) and any(t("go_wait") in l for l in lines)
+                  and merged_block(lines).split("\n")[0] == f"{t('merged').strip()} (33)")
+
+        # All existing Ready states keep distinct codes; conflict and findings both need a worker.
+        events[0]["phase"] = "review_befund"
+        events[1]["phase"] = "review_running"
+        events[2]["phase"] = "accepted"
+        events[3]["main"] = [f"app@{sha('0')}"]
+        events[4].update(prs=[f"app#30@{sha('f')}"], main=[f"app@{sha('c')}"])
+        open(os.path.join(herd, names[5] + ".task.md"), "w").write("stacked_on: queued-0\n")
+        open(os.path.join(herd, "reprobe-" + names[6] + ".log"), "w").write("KONFLIKT: file.py\n")
+        write_events()
+        os.environ.update(COLUMNS="38", LINES="34")
+        lines = strip(render("", [herd])[0])
+        ready = lane_rows(lines, "ready")
+        codes = [l.split()[1] for l in ready]
+        check("compact: K, W, R, A, P, stale S, partner/base B, M in attention order",
+              codes == sorted(codes, key=list(READY_COMPACT).index) and set(codes) == set(READY_COMPACT)
+              and codes.count("K") == 2)
+        legend = lines[lane_index(lines, "ready") - 1]
+        check("compact: every present state in one narrow legend", text_width(legend) <= 37
+              and all(f"{icon}{code}" in legend for code, (icon, _) in READY_COMPACT.items()))
+        os.environ.update(LINES="26")
+        lines = strip(render("", [herd])[0])
+        check("compact: Ready overflow preserves both workers and three queued entries",
+              len(lines) <= 25 and any(l.startswith("+") for l in lane_rows(lines, "ready"))
+              and all(any(l.startswith(f"● worker-{i}") for l in lines) for i in range(2))
+              and all(any(l.startswith(f"◌ queued-{i}") for l in lane_rows(lines, "queue")) for i in range(3)))
+        events += [{"ts": iso(5), "slice": f"worker-{i}", "phase": "working", "since": iso(5)} for i in range(2, 5)]
+        events += [{"ts": iso(600), "slice": f"queued-{i}", "phase": "queued", "pos": i + 1} for i in range(3, 5)]
+        write_events()
+        os.environ.update(LINES="34")
+        lines = strip(render("", [herd])[0])
+        check("compact: one line for every worker even above three; three queue entries plus overflow",
+              all(any(l.startswith(f"● worker-{i}") for l in lines) for i in range(5))
+              and all(any(l.startswith(f"◌ queued-{i}") for l in lane_rows(lines, "queue")) for i in range(3))
+              and any(l.startswith("+2 ") for l in lane_rows(lines, "queue")))
+        check("compact: lane titles count every entry, also the hidden ones",
+              lines[lane_index(lines, "queue")] == f"{t('lane_queue')} (5)"
+              and lines[lane_index(lines, "work")] == f"{t('lane_work')} (5)")
+        events = [ev for ev in events if ev["phase"] == "working"]
+        write_events()
+        os.environ.update(COLUMNS="60", LINES="60")
+        lines = strip(render("", [herd])[0])
+        check("roomy panel with no Queue or Ready keeps the normal footer",
+              merged_block(lines).split("\n")[0] == f"{t('merged').strip()} (33)")
+        row = (0, "長い名前🤖" * 10, "✓", GREEN, "", "", "", {"compact_state": "M", "prs": ["api#12345678901234567890"]})
+        line = strip([compact_ready_line(row, 20)])[0]
+        check("compact: wide names fit; oversized PR refs omitted", text_width(line) <= 20
+              and line.endswith("…") and "1234567890" not in line)
+    finally:
+        g.update(saved)
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def ask_checks(herd, tmp, strip, check):

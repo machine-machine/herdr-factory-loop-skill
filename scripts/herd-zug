@@ -79,6 +79,8 @@ DEFAULTS = {
     "after_merge": None,
     "main_moved_retries": 2,
     "stop_pause_s": 600,
+    # automatic fix round for a purely mechanical finding: a conflict with main, or red tests only in these files
+    "auto_fix": {"max": 2, "tests": []},
     "repos": {},
 }
 
@@ -612,8 +614,8 @@ def collect(zug, names):
 
 # ------------------------------------------------------------------------------------------ Phasen
 
-def herd_phase(zug, s, phase, note, **fields):
-    cmd = [sys.executable, os.path.join(HERE, "herd-phase"), zug.herd, s, phase, "--by", "orchestrator",
+def herd_phase(zug, s, phase, note, by="orchestrator", **fields):
+    cmd = [sys.executable, os.path.join(HERE, "herd-phase"), zug.herd, s, phase, "--by", by,
            "--note", note]
     for k, v in fields.items():
         cmd += ["--field", f"{k}={json.dumps(v, ensure_ascii=False)}"]
@@ -641,6 +643,97 @@ def befund(zug, unit, run_id, why, details, others):
         herd_phase(zug, s, "review_befund", f"Merge-Zug {run_id}: {why}: {' '.join(sorted(details))[:300]}",
                    run_id=run_id, befunde_file=rel)
         zug.say(f"   {s} → review_befund ({rel})")
+        nach_befund(zug, unit, s, why, details, os.path.join(zug.herd, rel))
+
+
+# 15.12.: ein Zug-Befund weckt den Orchestrator (vorher lagen Befunde stundenlang unbemerkt), und ein rein mechanischer
+# Befund bekommt selbst eine Fixrunde, höchstens auto_fix.max (Vorgabe 2) je Slice.
+AUTO_FIX_NOTE = "automatische Fixrunde: mechanischer Zug-Befund"
+
+
+def mechanisch(why, details, tests=()):
+    """Grund, wenn der Befund rein mechanisch ist, sonst None: Konflikt mit main, oder alle neu roten Tests liegen in
+    den Dateien aus auto_fix.tests (z. B. eine Routentabelle, in die jede neue Route eingetragen werden muss)."""
+    if why.startswith("Konflikt mit main"):
+        return "Konflikt mit main"
+    tests = set(tests or ())
+    if tests and why.startswith("neu rot") and details and all(str(d).split("::")[0] in tests for d in details):
+        return f"nur {', '.join(sorted({str(d).split('::')[0] for d in details}))}"
+    return None
+
+
+def befund_lesen(path):
+    """(why, details) aus einer Befunddatei des Zugs — Kopfzeile „# s: Merge-Zug run — why“, Liste unter
+    „## Neu rot bzw. Konflikt“ (Selbstprüfung und Nachprüfen von Hand)."""
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    m = re.match(r"^# [^:]+: Merge-Zug \S+ — (.*)$", lines[0] if lines else "")
+    why = m.group(1).strip() if m else ""
+    details, inside = set(), False
+    for ln in lines[1:]:
+        if ln.startswith("## "):
+            inside = ln.strip() == "## Neu rot bzw. Konflikt"
+            continue
+        mm = re.match(r"^- `(.+)`$", ln) if inside else None
+        if mm:
+            details.add(mm.group(1))
+    return why, details
+
+
+def auto_fixes(herd, s):
+    return sum(1 for ev in he.read(herd) if ev.get("slice") == s and ev.get("phase") == "fix_queued"
+               and ev.get("by") == "merge" and str(ev.get("note", "")).startswith(AUTO_FIX_NOTE))
+
+
+def wecken(zug, text):
+    """Eine Zeile an den Orchestrator (HERD_ORCH_PANE); ohne Pane nur ins Log. Ein Fehlschlag wird einmal wiederholt."""
+    pane = os.environ.get("HERD_ORCH_PANE", "")
+    if not pane:
+        zug.say(f"   (HERD_ORCH_PANE fehlt, niemand geweckt) {text}")
+        return
+    for versuch in (1, 2):
+        try:
+            p = subprocess.run(["herdr", "agent", "prompt", pane, text], capture_output=True, text=True, timeout=30)
+            if p.returncode == 0:
+                zug.say(f"   Orchestrator {pane} geweckt")
+                return
+            err = (p.stderr or p.stdout).strip()[:200]
+        except (OSError, subprocess.SubprocessError) as e:
+            err = str(e)[:200]
+        if versuch == 1:
+            time.sleep(10)
+    zug.say(f"   Wecken von {pane} fehlgeschlagen: {err}")
+
+
+def nach_befund(zug, unit, s, why, details, path):
+    heads = [h for h in unit.heads if h.slice == s]
+    prs = ", ".join(h.label for h in heads) or "?"
+    af = zug.cfg.get("auto_fix") or {}
+    auto_max = int(af.get("max", 2))
+    grund = mechanisch(why, details, af.get("tests") or ())
+    # Im Paket bekommt bei einem Konflikt nur die Slice mit dem kollidierenden Kopf die Fixrunde; die Routentabelle
+    # nur, wenn die Einheit eine einzige Slice ist (sonst ist nicht sicher, wessen Route fehlt).
+    if grund and len(unit.slices) > 1:
+        if grund.startswith("Konflikt"):
+            grund = grund if any(str(d).startswith(h.label + " ") for d in details for h in heads) else None
+        else:
+            grund = None
+    zusatz = ""
+    if grund:
+        n = auto_fixes(zug.herd, s)
+        if n < auto_max:
+            try:
+                herd_phase(zug, s, "fix_queued", f"{AUTO_FIX_NOTE} ({grund}, {n + 1}/{auto_max})", by="merge",
+                           befunde_file=path)
+                zug.say(f"   {s} → fix_queued ({AUTO_FIX_NOTE}, {n + 1}/{auto_max})")
+                zusatz = f"; mechanisch ({grund}) → automatische Fixrunde {n + 1}/{auto_max} eingereiht, herd-watch setzt den Worker fort"
+            except Stop as e:
+                zug.say(f"   automatische Fixrunde für {s} nicht geschrieben: {e}")
+                zusatz = f"; mechanisch, aber fix_queued scheiterte: {str(e)[:120]}"
+        else:
+            zusatz = f"; mechanisch, aber schon {n} automatische Fixrunden — bitte selbst ansehen"
+    wecken(zug, f"herd-zug {os.path.basename(zug.herd)}: Befund {s} ({prs}) — {why}: "
+                f"{' '.join(sorted(details))[:160]}; Befunde: {path}{zusatz}")
 
 
 # ------------------------------------------------------------------------------------------ eine Runde

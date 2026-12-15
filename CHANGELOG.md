@@ -7,6 +7,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **herd-zug: after a finding.** The train wakes the orchestrator (`herdr agent prompt $HERD_ORCH_PANE`, log only
+  without it) and queues an automatic fix round (`fix_queued --by merge` with the findings file) for a purely
+  mechanical finding: a conflict with main, or red tests only in the files of `auto_fix.tests` (default none).
+  At most `auto_fix.max` (default 2) per slice; `max: 0` turns it off.
+- **herd-board: merge train and counts.** Under the header "merge train until Fri 11:00Z" (de "Merge-Zug bis …")
+  instead of a wave, without a merged count (Merged today lists them). Every lane title carries its true number of
+  entries, "Queue (20)", also when a tight panel hides some. Compact mode for tight panels: one line per worker,
+  first three queue entries, Ready as one-line state codes with a legend. A running train's `--slices` list counts
+  as the merge word for its slices. "Watchdog off since …" in red when `<herd>/waechter.bis` has passed with open
+  slices. Missing `HERD_BOARD_*` settings come from `~/.config/herd/board.env`; `--open` reuses an orphaned board
+  pane after a restart.
+- **herd-spawn: OpenAI plan workers.** `agent: codex` and `agent: opencode` run only on the ChatGPT plan (no
+  `OPENAI_*` key). While `$HERD_OPENAI_LIMIT` (default `~/.config/herd/openai-limit`) exists, new Codex/opencode
+  starts run as Claude Sonnet; `neu_als=claude` on the last queued/fix_queued event starts a new Claude session in
+  the same worktrees instead of resuming. herd-watch ignores codex processes when deciding a slice has reported.
 - **herd-zug — Merge-Zug** (`docs/herd-zug.md`): prüft alle review_ok-Slices der Merge-Liste je Repo zusammen
   (main aus dem Cache oder frisch, dann main + alle PR-Köpfe), schreibt ohne neues Rot ein frisches review_ok
   (prs, main, run_id, lows) und mergt alles mit einem `herd-merge`-Paket (`together_with … # zug`). Bei Rot

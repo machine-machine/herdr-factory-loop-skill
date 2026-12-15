@@ -346,6 +346,38 @@ class SpawnTest(Base):
         self.assertEqual((ev["phase"], ev["session_id"], ev["by"]), ("working", sid, "watch"))
         self.assertIn("fix round", ev["note"])
 
+    def test_neu_als_claude_starts_new_sonnet_session_instead_of_resume(self):
+        # a limit checker of the herd: opencode worker stuck on the OpenAI limit -> fix_queued + neu_als=claude
+        self.add_herd([("w1:p9", 40, None)])   # even a live bare pane of the old worker is not resumed in place
+        self.slice("oc", "agent: opencode\nmodel: gpt-6.3-astra\neffort: high")
+        self.phase("oc", "working", pane="w1:p9", session_id="ses_abc", agent="opencode")
+        he.append(self.herd, "oc", "fix_queued", by="recover", force=True, note="OpenAI-Limit",
+                  befunde_file="oc.openai-limit.md", neu_als="claude")
+        r = self.spawn("oc", "--resume", env={"HERD_SPAWN_BY": "watch"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = self.runs()[0][3]
+        ev = he.last(self.herd, "oc")
+        self.assertIn(f"claude --session-id {ev['session_id']} --model claude-sonnet-5-5 --effort medium", line)
+        self.assertNotIn("--resume", line)
+        self.assertNotIn("opencode --", line)
+        self.assertIn(os.path.join(self.herd, "oc.openai-limit.md"), line)
+        self.assertIn("stopped at its usage", line.replace("\\ ", " "))
+        self.assertNotEqual(ev["pane"], "w1:p9")
+        self.assertEqual((ev["phase"], ev["model"], ev.get("agent")), ("working", "claude-sonnet-5-5", None))
+        uuid.UUID(ev["session_id"], version=4)
+        self.assertIn("neu_als=claude", ev["note"])
+
+    def test_plain_fix_queued_of_opencode_slice_still_resumes_opencode(self):
+        self.slice("oc2", "agent: opencode\nmodel: gpt-6.3-astra")
+        self.phase("oc2", "working", pane="w1:p9", session_id="ses_x", agent="opencode")
+        self.phase("oc2", "accepted", "review_running", "review_befund")
+        self.phase("oc2", "fix_queued", befunde_file="oc2.befunde.md")
+        meta_env = {"HERD_OPENCODE_MODELS": os.path.join(self.root, "none.txt")}
+        r = self.spawn("oc2", "--resume", env=meta_env)
+        self.assertNotEqual(r.returncode, 0)   # stays opencode: refused for the missing plan-model list, no Claude start
+        self.assertIn("opencode", r.stderr)
+        self.assertEqual(self.runs(), [])
+
     def test_resume_prompts_live_idle_pane(self):
         self.add_herd([("w1:p2", 40, None)])
         sid = str(uuid.uuid4())
