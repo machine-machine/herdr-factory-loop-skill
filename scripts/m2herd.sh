@@ -2978,6 +2978,7 @@ GRAPHEOF
 #      put under the four questions, measured by the verifier.
 # Getting that wrong is the classic failure both ways: a fact becomes a fake task,
 # or a task gets buried in a context blob.
+# shellcheck disable=SC2034  # the section names, kept as reference next to the classifier
 PROMPT_SECTIONS="Objective|Context|Constraints|Intents|Done when|Verifier"
 prompt_dir() { echo "$DIR/.m2herd/prompt"; }
 

@@ -337,7 +337,7 @@ elif [ "$agent" = codex ]; then
     cd_=$(cd "$wt" && cd "$(git rev-parse --git-common-dir 2>/dev/null || echo .)" && pwd)
     for d in "$gd" "$cd_/objects" "$cd_/refs" "$cd_/logs"; do [ -n "$d" ] && [ -d "$d" ] && cflags+=(--add-dir "$d"); done
   done
-  # shellcheck disable=SC2206  # space separated on purpose
+  # shellcheck disable=SC2206,SC2207  # space separated on purpose
   extra=(${HERD_CODEX_DIRS:-} $(jq -r '.codex_dirs[]?' <<<"$meta"))
   for d in "${extra[@]}"; do d=${d/#\~/$HOME}; [ -d "$d" ] && cflags+=(--add-dir "$d"); done
   qflags=$(printf '%q ' "${cflags[@]}")
