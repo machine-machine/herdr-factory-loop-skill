@@ -47,7 +47,12 @@ zwei Suiten statt acht.
    bevor er sammelt. Dann läuft **ein** `herd-merge <herd> <slice> --go "<Wortlaut>"` für das ganze Paket, API vor
    UI. Gilt eine `.merge-order`, wird sie als `HERD_MERGE_ORDER` übergeben. Für jede gemergte Slice läuft danach
    `after_merge`.
-7. **Cache.** Für den geprüften Baum (main + alle Köpfe) wird gemerkt, was dort und schon auf main rot war. Nach
+7. **Nach einem Befund.** Der Zug weckt den Orchestrator mit einer Zeile (`herdr agent prompt $HERD_ORCH_PANE`;
+   ohne `HERD_ORCH_PANE` nur ins Log). Ist der Befund mechanisch (siehe `auto_fix`), schreibt er selbst
+   `fix_queued` mit der Befunddatei (`--by merge`), höchstens `auto_fix.max` Mal je Slice; herd-watch setzt den
+   Worker dann fort. In einem Paket bekommt bei einem Konflikt nur die Slice mit dem kollidierenden Kopf die
+   Fixrunde, rote Tests nur, wenn die Einheit eine einzige Slice ist.
+8. **Cache.** Für den geprüften Baum (main + alle Köpfe) wird gemerkt, was dort und schon auf main rot war. Nach
    dem Squash-Merge ist genau das der neue main, und der nächste Zug spart sich den main-Lauf. Das gilt für jedes
    Repo, auch für die UI (rote Prüfpunkte sind dort `tsc` bzw. `lint`). Format und Ordner sind dieselben wie bei
    `reprobe.sh` (`~/.m2herd/state/reprobe-cache/<repo>/<baum>.rot`), beide nutzen also denselben Cache.
@@ -85,6 +90,7 @@ Vorlage mit den Rezepten für gst-gen-api, gst-gen-ui und artenschutz-ingest:
 | `parallel` | `high_mb`, `high`, `low`, `serial_below_mb` |
 | `slot` | `lock` (Pfad von Platz 1), `slots`, `min_free_mb`, `limits_env` (optional) |
 | `after_merge` | Shell-Befehl je gemergter Slice, `{slice}` wird ersetzt |
+| `auto_fix` | `max` (Vorgabe 2): so viele automatische Fixrunden je Slice für einen mechanischen Befund; `tests` (Vorgabe leer): Testdateien, deren Rot allein als mechanisch gilt (z. B. eine Routentabelle). Ein Konflikt mit main ist immer mechanisch. `max: 0` schaltet das ab |
 | `main_moved_retries`, `stop_pause_s` | Neuprüfung bei bewegtem main; Pause der Schleife nach einem Stopp (600 s) |
 | `repos.<name>.src` | Hauptcheckout (Remote `origin`) |
 | `repos.<name>.keep` | Ordner, die `git clean` stehen lässt |

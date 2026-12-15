@@ -174,10 +174,23 @@ class Zug(Base):
         self.assertEqual(self.phase("p"), "merged")
         self.assertEqual(self.phase("q"), "review_ok")  # zurückgestellt, nicht bestraft
         self.assertIn("zurückgestellt q", self.log())
-        # im nächsten Zug kollidiert q mit dem neuen main → Befund
+        # im nächsten Zug kollidiert q mit dem neuen main → Befund; ein Konflikt ist mechanisch → Fixrunde von selbst
         rc, out, err = self.zug()
+        evs = [e for e in he.read(self.w.herd) if e["slice"] == "q"]
+        self.assertEqual([e["phase"] for e in evs[-2:]], ["review_befund", "fix_queued"], out + err)
+        self.assertIn("Konflikt mit main", evs[-2]["note"])
+        self.assertEqual(evs[-1]["by"], "merge")
+        self.assertTrue(evs[-1]["befunde_file"].endswith(evs[-2]["befunde_file"]))
+        self.assertIn("HERD_ORCH_PANE fehlt", self.log())   # no pane to wake in the test: logged only
+
+    def test_auto_fix_max_zero_leaves_the_finding_to_the_orchestrator(self):
+        self.mk("p", {"acme-api": {"shared.txt": "p\n"}})
+        self.mk("q", {"acme-api": {"shared.txt": "q\n"}})
+        off = {"auto_fix": {"max": 0}}
+        self.zug(cfg=off)
+        rc, out, err = self.zug(cfg=off)
         self.assertEqual(self.phase("q"), "review_befund", out + err)
-        self.assertIn("Konflikt mit main", he.last(self.w.herd, "q")["note"])
+        self.assertIn("schon 0 automatische Fixrunden", self.log())
 
     def test_changed_head_does_not_ride(self):
         self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
@@ -423,6 +436,23 @@ class Aufruf(Base):
         self.assertEqual(self.phase("a"), "review_ok")
         self.assertEqual(self.phase("b"), "review_ok")
         self.assertIn("Partner d ist accepted", self.log())
+
+
+class Mechanisch(unittest.TestCase):
+    def test_only_conflicts_and_configured_test_files_are_mechanical(self):
+        m = zugmod.mechanisch
+        self.assertEqual(m("Konflikt mit main abc", {"acme-api#2 (acme-api)"}), "Konflikt mit main")
+        red = {"tests/test_routes.py::test_table"}
+        self.assertIsNone(m("neu rot: 1", red))   # default: no test file counts as mechanical
+        self.assertEqual(m("neu rot: 1", red, ["tests/test_routes.py"]), "nur tests/test_routes.py")
+        self.assertIsNone(m("neu rot: 2", red | {"tests/test_x.py::t"}, ["tests/test_routes.py"]))
+        self.assertEqual(zugmod.load_config_dict({})["auto_fix"], {"max": 2, "tests": []})
+
+    def test_befund_file_round_trip(self):
+        path = os.path.join(self.enterContext(__import__("tempfile").TemporaryDirectory()), "b.md")
+        with open(path, "w") as f:
+            f.write("# s: Merge-Zug zug-1 — neu rot: 1\n\n## Neu rot bzw. Konflikt\n\n- `tests/a.py::t`\n\n## Prüfen\n")
+        self.assertEqual(zugmod.befund_lesen(path), ("neu rot: 1", {"tests/a.py::t"}))
 
 
 class Kopfzeilen(Base):
