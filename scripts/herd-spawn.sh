@@ -109,7 +109,7 @@ hdr = he.task_header(herd, s)
 agent = (hdr.get("agent") or "claude").strip().lower()
 st = he.state(herd)
 cur = st.get(s)
-# 15.12.: `neu_als=claude` am letzten Ereignis (fix_queued/queued, geschrieben von fahrplan/openai-limit-pruefen.sh, wenn
+# 15.12.: `neu_als=claude` am letzten Ereignis (fix_queued/queued, geschrieben von einer Limit-Prüfung der Herde, wenn
 # ein opencode/Codex-Worker am OpenAI-Limit hängt): statt die Sitzung fortzusetzen, eine NEUE Claude-Sitzung (Sonnet
 # medium) im selben Worktree starten. Zweig, Worktree und PR bleiben; die alte Pane hat der Aufrufer geschlossen.
 neu = bool(cur) and cur["phase"] in ("fix_queued", "queued") and str(cur.get("neu_als") or "").lower() == "claude"

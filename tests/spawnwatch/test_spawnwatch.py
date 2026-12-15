@@ -347,7 +347,7 @@ class SpawnTest(Base):
         self.assertIn("fix round", ev["note"])
 
     def test_neu_als_claude_starts_new_sonnet_session_instead_of_resume(self):
-        # fahrplan/openai-limit-pruefen.sh: opencode worker stuck on the OpenAI limit -> fix_queued + neu_als=claude
+        # a limit checker of the herd: opencode worker stuck on the OpenAI limit -> fix_queued + neu_als=claude
         self.add_herd([("w1:p9", 40, None)])   # even a live bare pane of the old worker is not resumed in place
         self.slice("oc", "agent: opencode\nmodel: gpt-6.3-astra\neffort: high")
         self.phase("oc", "working", pane="w1:p9", session_id="ses_abc", agent="opencode")
