@@ -20,7 +20,7 @@ export PATH="$tmp/fakebin:$HOME/.local/bin:$PATH"
 pass=0 fail=0
 check() { if eval "$2"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $1"; fi; }
 
-bins="m2herd m2herd-up m2herd-migrate herd-board herd-spawn herd-phase herd-watch herd-limits herd-recover herd-clash herd-merge herd-zug herd-context m2herd-purge m2herd-steer"
+bins="m2herd m2herd-up m2herd-migrate herd-board herd-spawn herd-phase herd-watch herd-inbox herd-limits herd-recover herd-clash herd-merge herd-zug herd-context m2herd-purge m2herd-steer"
 declare -A src=([m2herd]=m2herd.sh [m2herd-up]=m2herd-up.sh [herd-spawn]=herd-spawn.sh)
 
 # a link of the user's own, pointing elsewhere, must survive --uninstall
@@ -43,6 +43,7 @@ check "moved file kept its content" 'grep -q local "$HOME"/.local/bin/herd-clash
 # linked tools resolve their own dir (herd_events import) through the symlink
 check "herd-phase --help via link" '"$HOME/.local/bin/herd-phase" --help >/dev/null 2>&1'
 check "herd-context --help via link" '"$HOME/.local/bin/herd-context" --help >/dev/null 2>&1'
+check "herd-inbox --help via link" '"$HOME/.local/bin/herd-inbox" --help >/dev/null 2>&1'
 check "m2herd-migrate --help via link" '"$HOME/.local/bin/m2herd-migrate" --help >/dev/null 2>&1'
 
 # the steer gate's registered timeout covers its own limits (read -t 5 + timeout 8 in the hook)

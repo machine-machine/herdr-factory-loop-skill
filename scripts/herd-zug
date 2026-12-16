@@ -54,6 +54,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import herd_events as he  # noqa: E402
+import herd_inbox  # noqa: E402
 
 
 def _load(name, filename):
@@ -685,14 +686,22 @@ def auto_fixes(herd, s):
                and ev.get("by") == "merge" and str(ev.get("note", "")).startswith(AUTO_FIX_NOTE))
 
 
-def wecken(zug, text):
-    """Eine Zeile an den Orchestrator (HERD_ORCH_PANE); ohne Pane nur ins Log. Ein Fehlschlag wird einmal wiederholt."""
+def wecken(zug, text, s=""):
+    """Inbox vor Pane, sonst nur Log. Ein Fehlschlag wird einmal wiederholt."""
+    inbox = os.environ.get("HERD_ORCH_INBOX", "")
     pane = os.environ.get("HERD_ORCH_PANE", "")
-    if not pane:
+    herd = os.path.basename(zug.herd)
+    if s and not inbox:
+        text = f"herd-zug {herd}: Befund {s} {text}"
+    if not inbox and not pane:
         zug.say(f"   (HERD_ORCH_PANE fehlt, niemand geweckt) {text}")
         return
     for versuch in (1, 2):
         try:
+            if inbox:
+                herd_inbox.append(inbox, "herd-zug", text, herd=herd, slice=s, art="Befund")
+                zug.say(f"   Orchestrator über Inbox {inbox} geweckt")
+                return
             p = subprocess.run(["herdr", "agent", "prompt", pane, text], capture_output=True, text=True, timeout=30)
             if p.returncode == 0:
                 zug.say(f"   Orchestrator {pane} geweckt")
@@ -702,7 +711,8 @@ def wecken(zug, text):
             err = str(e)[:200]
         if versuch == 1:
             time.sleep(10)
-    zug.say(f"   Wecken von {pane} fehlgeschlagen: {err}")
+    ziel = f"Inbox {inbox}" if inbox else pane
+    zug.say(f"   Wecken von {ziel} fehlgeschlagen: {err}")
 
 
 def nach_befund(zug, unit, s, why, details, path):
@@ -732,8 +742,7 @@ def nach_befund(zug, unit, s, why, details, path):
                 zusatz = f"; mechanisch, aber fix_queued scheiterte: {str(e)[:120]}"
         else:
             zusatz = f"; mechanisch, aber schon {n} automatische Fixrunden — bitte selbst ansehen"
-    wecken(zug, f"herd-zug {os.path.basename(zug.herd)}: Befund {s} ({prs}) — {why}: "
-                f"{' '.join(sorted(details))[:160]}; Befunde: {path}{zusatz}")
+    wecken(zug, f"({prs}) — {why}: {' '.join(sorted(details))[:160]}; Befunde: {path}{zusatz}", s)
 
 
 # ------------------------------------------------------------------------------------------ eine Runde

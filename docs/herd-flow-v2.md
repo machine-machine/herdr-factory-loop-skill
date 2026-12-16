@@ -103,8 +103,12 @@ All in `scripts/`, linked by `install.sh` into `~/.local/bin` without the extens
 - `herd-watch <herd>` — long-running (does not exit per event): starts `fix_queued` before `queued`,
   respects `stacked_on` (base at least `accepted`), keeps a slice queued when its start fails
   (logs the error, retries next tick), recognises herdr `done`, finds the `herd` tab by label (no
-  hard-coded tab id), wakes the orchestrator on reported/blocked via `herdr agent prompt` only to the
-  pane named in `HERD_ORCH_PANE`.
+  hard-coded tab id), wakes the orchestrator on reported/blocked/gone via `HERD_ORCH_INBOX` or,
+  if unset, via `herdr agent prompt` to `HERD_ORCH_PANE` (neither set: log only).
+- `herd-inbox follow` — run as a background monitor in the orchestrator session. Set `HERD_ORCH_INBOX`
+  to the same absolute JSONL file path for the monitor, `herd-watch`, `herd-zug` and `herd-spawn`.
+  Codex/opencode workers then leave their report and status for `herd-watch` instead of typing a message.
+  `follow` shows new entries only; `herd-inbox tail -n 10` shows the latest ten.
 - `herd-clash <herd>` — prints overlapping files between live slices per repo; `--json` for the board.
 - `herd-context <role> <herd> <slice>` — writes `<herd>/<slice>.ctx.<role>.md` (role: worker,
   reviewer, fixer). Head: generation time, head shas, and the command behind every section.

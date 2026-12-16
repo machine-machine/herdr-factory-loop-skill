@@ -10,6 +10,8 @@ and no lage index is ever touched.
 import json
 import os
 import re
+import runpy
+import select
 import shutil
 import subprocess
 import sys
@@ -17,6 +19,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SCRIPTS = os.path.normpath(os.path.join(HERE, "..", "..", "scripts"))
@@ -207,6 +210,52 @@ class LimitsTest(Base):
         self.assertIn("HERD_MAX_SLOTS", r.stdout)
 
 
+class InboxTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.root, "post", "eingang")
+        self.env["HERD_ORCH_INBOX"] = self.path
+
+    def inbox(self, *args):
+        r = self.run_script("herd-inbox", *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_inbox_add_tail(self):
+        self.inbox("add", "--von", "test", "alt")
+        text = "Grüße\nnoch eine Zeile"
+        self.inbox("add", "--von", "test", "--herd", "h", "--slice", "s", "--art", "info", text)
+        old, row = map(json.loads, rd(self.path).splitlines())
+        self.assertEqual(old["text"], "alt")
+        ts = row.pop("ts")
+        self.assertRegex(ts, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(row, dict(von="test", herd="h", slice="s", art="info", text=text))
+        self.assertEqual(self.inbox("tail", "-n", "1"), f"{ts[11:16]}Z test s info — Grüße noch eine Zeile\n")
+
+    def test_inbox_follow(self):
+        self.inbox("add", "--von", "test", "alt")
+        with subprocess.Popen([os.path.join(SCRIPTS, "herd-inbox"), "follow"], env=self.env,
+                              stdout=subprocess.PIPE, bufsize=0) as p:
+            try:
+                # Erst nach der ersten zugestellten Probe ist der Leser sicher am Dateiende.
+                for _ in range(10):
+                    self.inbox("add", "--von", "test", "bereit")
+                    if select.select([p.stdout], [], [], 0.5)[0]:
+                        break
+                else:
+                    self.fail("follow meldet sich nicht")
+                self.assertIn("bereit", p.stdout.readline().decode())
+                self.inbox("add", "--von", "test", "--slice", "a", "--art", "info", "eins")
+                os.rename(self.path, self.path + ".alt")
+                self.inbox("add", "--von", "test", "--slice", "a", "--art", "info", "zwei")
+                for text in ("eins", "zwei"):
+                    self.assertTrue(select.select([p.stdout], [], [], 5)[0], text)
+                    self.assertRegex(p.stdout.readline().decode(), rf"^\d\d:\d\dZ test a info — {text}\n$")
+            finally:
+                p.terminate()
+                p.wait(timeout=5)
+
+
 class SpawnTest(Base):
     def spawn(self, s, *args, env=None):
         return self.run_script("herd-spawn.sh", self.herd, s, *args,
@@ -214,6 +263,43 @@ class SpawnTest(Base):
 
     def runs(self):
         return [c for c in self.herdr_calls() if c[:2] == ["pane", "run"]]
+
+    def test_inbox_meldung(self):
+        codex = os.path.join(self.root, "codex")
+        wr(codex, "#!/bin/sh\necho ChatGPT\n")
+        os.chmod(codex, 0o755)
+        models, rules = os.path.join(self.root, "models"), os.path.join(self.root, "rules")
+        wr(models, "test-model\n")
+        wr(rules, "{{MELDUNG}}\n")
+        self.env.update(PATH=self.root + os.pathsep + self.env["PATH"], HERD_CODEX_MODELS=models,
+                        HERD_CODEX_RULES=rules, HERD_CODEX_SID_WAIT="5", HERD_REPORT_PANE="w1:p8")
+        inbox = os.path.join(self.root, "inbox")
+        for s, env in (("normal", {}), ("post", {"HERD_ORCH_INBOX": inbox}),
+                       ("probe", {"HERD_ORCH_INBOX": inbox, "HERD_REPORT_PANE": "-"})):
+            self.slice(s, "agent: codex\nmodel: test-model")
+            r = self.spawn(s, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            prompt = rd(os.path.join(self.herd, s + ".codex-prompt.md"))
+            if s == "normal":
+                self.assertIn("herdr agent prompt w1:p8", prompt)
+            else:
+                self.assertNotIn("herdr agent prompt", prompt)
+                self.assertIn("Probelauf" if s == "probe" else "herd-watch", prompt)
+            if s == "post":
+                for part in ("post.out.md", "post.status.json", "TASK_DONE_post"):
+                    self.assertIn(part, prompt)
+        # Bei Wiederaufnahme zählt der Kurzprompt, nicht die neu erzeugte Regeldatei.
+        pane = he.last(self.herd, "normal")["pane"]
+        st = self.herdr()
+        next(a for a in st["agents"] if a["pane_id"] == pane)["agent_status"] = "idle"
+        self.herdr(st)
+        self.phase("normal", "accepted", "review_running", "review_befund")
+        self.phase("normal", "fix_queued", befunde_file="normal.befunde.md")
+        r = self.spawn("normal", "--resume", env={"HERD_ORCH_INBOX": inbox})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = next(c[3] for c in self.herdr_calls() if c[:2] == ["agent", "prompt"])
+        self.assertIn("herd-watch", prompt)
+        self.assertIn("TASK_DONE_normal", prompt)
 
     def test_first_worker_creates_herd_tab_and_records_event(self):
         self.slice("alpha", "tickets: 1\nmodel: claude-fable-5-1\neffort: xhigh", repos=("api", "ui"))
@@ -451,6 +537,31 @@ class WatchTest(Base):
 
     def prompts(self):
         return [c for c in self.herdr_calls() if c[:2] == ["agent", "prompt"] and c[2] == ANCHOR]
+
+    def test_inbox_wake(self):
+        self.herdr({"fail": [""]})
+        inbox = os.path.join(self.root, "post", "eingang")
+        with patch.dict(os.environ, dict(self.env, HERD_ORCH_INBOX=inbox), clear=True):
+            watch = runpy.run_path(os.path.join(SCRIPTS, "herd-watch"))["Watch"](self.herd)
+            watch.once("alpha", "reported", "runde", "Bericht da")
+            watch.once("alpha", "reported", "runde", "Bericht da")
+        self.assertEqual(self.herdr_calls(), [])
+        row = json.loads(rd(inbox))
+        self.assertEqual((row["von"], row["herd"], row["slice"], row["art"], row["text"]),
+                         ("herd-watch", "herd", "alpha", "reported", "Bericht da"))
+        self.assertIn(inbox, rd(os.path.join(self.herd, "watch.log")))
+
+    def test_inbox_retry(self):
+        self.slice("alpha")
+        self.phase("alpha", "working", pane="w1:p9")
+        inbox = os.path.join(self.root, "post")
+        os.mkdir(inbox)
+        env = {"HERD_ORCH_INBOX": inbox}
+        self.assertIn("WAKE FAILED", self.tick(env))
+        os.rmdir(inbox)
+        self.tick(env)
+        self.assertEqual(json.loads(rd(inbox))["art"], "gone")
+        self.assertEqual(self.prompts(), [])
 
     def test_fix_queued_starts_before_queued_one_per_tick(self):
         self.slice("aa")

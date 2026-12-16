@@ -84,6 +84,8 @@ elif cmd == "pane run":
     st["agents"] = [a for a in st["agents"] if a["pane_id"] != pane]
     st["agents"].append({"pane_id": pane, "tab_id": p["tab_id"], "agent_status": "working",
                          "cwd": "", "agent_session": {"value": m[1] if m else ""}})
+    if " codex -m " in line:
+        st["agents"][-1].update(agent="codex", agent_session={"value": "test-codex"})
     save()
     out({})
 elif cmd == "pane close":

@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Meldungen für den Orchestrator in HERD_ORCH_INBOX schreiben oder lesen."""
+import argparse
+from collections import deque
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import herd_inbox  # noqa: E402
+
+
+def show(line):
+    try:
+        row = json.loads(line)
+        fields = (row["ts"][11:16] + "Z", row["von"], row["slice"], row["art"], "—", row["text"])
+        message = " ".join(" ".join(fields).split())
+    except (ValueError, KeyError, TypeError):
+        print("herd-inbox: ungültige Zeile übersprungen", file=sys.stderr)
+        return
+    print(message, flush=True)
+
+
+def follow(path):
+    # Nur beim Start die alten Einträge überspringen, nie nach einer Neuanlage.
+    first = True
+    while True:
+        try:
+            with path.open("rb") as f:
+                if first:
+                    f.seek(0, os.SEEK_END)
+                while True:
+                    offset = f.tell()
+                    line = f.readline()
+                    if line.endswith(b"\n"):
+                        show(line)
+                        continue
+                    # Erst die alte Datei leer lesen, auch wenn sie während der Pause umbenannt wurde.
+                    current = path.stat()
+                    opened = os.fstat(f.fileno())
+                    if opened.st_size > f.tell():
+                        f.seek(offset)
+                        continue
+                    if not os.path.samestat(current, opened):
+                        break
+                    # Eine angefangene Zeile erst nach dem abschließenden LF ausgeben.
+                    f.seek(0 if current.st_size < offset else offset)
+                    time.sleep(0.2)
+        except FileNotFoundError:
+            time.sleep(0.2)
+        first = False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("add", help="eine Meldung anhängen")
+    add.add_argument("--von", required=True)
+    for name in ("herd", "slice", "art"):
+        add.add_argument("--" + name, default="")
+    add.add_argument("text")
+    commands.add_parser("follow", help="neue Meldungen ab jetzt anzeigen")
+    tail = commands.add_parser("tail", help="letzte Meldungen anzeigen")
+    tail.add_argument("-n", type=int, default=10, help="Anzahl (Vorgabe: 10)")
+    args = parser.parse_args()
+    if not os.environ.get("HERD_ORCH_INBOX"):
+        parser.error("HERD_ORCH_INBOX fehlt")
+    path = Path(os.environ["HERD_ORCH_INBOX"])
+    if args.command == "add":
+        herd_inbox.append(path, args.von, args.text, herd=args.herd, slice=args.slice, art=args.art)
+    elif args.command == "follow":
+        follow(path)
+    else:
+        if args.n < 0:
+            parser.error("-n muss mindestens 0 sein")
+        with path.open("rb") as f:
+            for line in deque(f, maxlen=args.n):
+                show(line)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except OSError as e:
+        sys.exit(f"herd-inbox: {e}")

@@ -112,6 +112,24 @@ class Base(unittest.TestCase):
 
 
 class Zug(Base):
+    def test_inbox_befund(self):
+        inbox = os.path.join(self.w.tmp, "post", "eingang")
+        self.w.env.update(HERD_ORCH_INBOX=inbox, HERD_ORCH_PANE="w1:p8")
+        fake = os.path.join(self.w.bin, "herdr")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho "$*" > "$0.log"\n')
+        os.chmod(fake, 0o755)
+        self.mk("alpha", {"acme-api": {"tests/a.t": "rot\n"}})
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 0, out + err)
+        self.assertFalse(os.path.exists(fake + ".log"))
+        self.assertIn(inbox, self.log())
+        with open(inbox) as f:
+            row = json.load(f)
+        self.assertEqual((row["von"], row["herd"], row["slice"], row["art"]),
+                         ("herd-zug", "herd", "alpha", "Befund"))
+        self.assertIn("tests/a.t::test", row["text"])
+
     def test_clean_train_one_run_per_repo_and_one_package(self):
         self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
         self.mk("b", {"acme-api": {"tests/b.t": "ok\n"}, "acme-ui": {"b.tsx": "b\n"}})

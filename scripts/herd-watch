@@ -12,9 +12,9 @@ Runs until killed (one tick every HERD_WATCH_INTERVAL s, default 60); it never e
    - blocked: herdr status `blocked`;
    - gone: the pane is neither in `herdr agent list` nor in `herdr pane list`, HERD_WATCH_GRACE s
      (default 180) after the start, without a report (a disturbance the orchestrator must see too).
-   Each transition wakes the orchestrator with ONE `herdr agent prompt` to the pane in HERD_ORCH_PANE (no
-   variable: logged only). De-duplicated per working round: `reported`/`gone` once, `blocked` once per
-   episode (unblocked and blocked again wakes again). A failed prompt is retried next tick.
+   Jeder Übergang weckt den Orchestrator über HERD_ORCH_INBOX, sonst per `herdr agent prompt` an
+   HERD_ORCH_PANE (ohne beides nur Log). `reported`/`gone` einmal pro Runde, `blocked` einmal pro
+   Blockade. Schlägt das Wecken fehl, folgt beim nächsten Durchlauf ein neuer Versuch.
 2. Starts at most one slice per tick (each start is a memory spike; herdr also needs a moment to show
    the new agent to herd-limits): `fix_queued` first (oldest first, resumed in their session), then
    `queued` (by `pos`, then age). A queued slice with `stacked_on` waits until every base slice is at
@@ -41,6 +41,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import herd_events as he  # noqa: E402
+import herd_inbox  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 AT_LEAST_ACCEPTED = {"accepted", "review_running", "review_ok", "merged"}
@@ -115,6 +116,8 @@ class Watch:
         self.lock_file = os.path.join(sdir, key + ".lock")
         self.grace = float(os.environ.get("HERD_WATCH_GRACE", "180"))
         self.orch = os.environ.get("HERD_ORCH_PANE", "")
+        self.inbox = os.environ.get("HERD_ORCH_INBOX", "")
+        self.target = f"Inbox {self.inbox}" if self.inbox else self.orch
         self.last_wait = None
         try:
             self.mem = json.load(open(self.state_file, encoding="utf-8"))
@@ -131,16 +134,19 @@ class Watch:
 
     # --- waking -------------------------------------------------------------------------------------------------
     def wake(self, s, kind, text):
-        if not self.orch:
+        if not self.target:
             log(self.herd, f"{kind.upper()} {s}: {text} (HERD_ORCH_PANE unset, nobody woken)")
             return True
-        msg = f"herd-watch {self.name}: {s} {kind} — {text}"
         try:
-            herdr("agent", "prompt", self.orch, msg, timeout=20)
+            if self.inbox:
+                herd_inbox.append(self.inbox, "herd-watch", text, herd=self.name, slice=s, art=kind)
+            else:
+                msg = f"herd-watch {self.name}: {s} {kind} — {text}"
+                herdr("agent", "prompt", self.orch, msg, timeout=20)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
-            log(self.herd, f"WAKE FAILED {s} {kind} to {self.orch}: {e} (retry next tick)")
+            log(self.herd, f"WAKE FAILED {s} {kind} to {self.target}: {e} (retry next tick)")
             return False
-        log(self.herd, f"{kind.upper()} {s}: woke {self.orch}")
+        log(self.herd, f"{kind.upper()} {s}: woke {self.target}")
         return True
 
     def once(self, s, kind, rnd, text):
@@ -279,7 +285,7 @@ def main(argv):
         print(f"herd-watch: another herd-watch already watches {w.herd}", file=sys.stderr)
         return 3
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    log(w.herd, f"herd-watch up (interval {interval:g}s, orchestrator {w.orch or 'none'})")
+    log(w.herd, f"herd-watch up (interval {interval:g}s, orchestrator {w.target or 'none'})")
     while True:
         try:
             w.tick()

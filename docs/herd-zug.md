@@ -47,8 +47,10 @@ zwei Suiten statt acht.
    bevor er sammelt. Dann läuft **ein** `herd-merge <herd> <slice> --go "<Wortlaut>"` für das ganze Paket, API vor
    UI. Gilt eine `.merge-order`, wird sie als `HERD_MERGE_ORDER` übergeben. Für jede gemergte Slice läuft danach
    `after_merge`.
-7. **Nach einem Befund.** Der Zug weckt den Orchestrator mit einer Zeile (`herdr agent prompt $HERD_ORCH_PANE`;
-   ohne `HERD_ORCH_PANE` nur ins Log). Ist der Befund mechanisch (siehe `auto_fix`), schreibt er selbst
+7. **Nach einem Befund.** Ist `HERD_ORCH_INBOX` gesetzt, schreibt der Zug den Befund in diese Datei.
+   `herd-inbox follow` meldet ihn in der Orchestrator-Sitzung, ohne ins Eingabefeld zu tippen.
+   Sonst gilt `herdr agent prompt $HERD_ORCH_PANE`, ohne Pane nur das Log.
+   Ist der Befund mechanisch (siehe `auto_fix`), schreibt er selbst
    `fix_queued` mit der Befunddatei (`--by merge`), höchstens `auto_fix.max` Mal je Slice; herd-watch setzt den
    Worker dann fort. In einem Paket bekommt bei einem Konflikt nur die Slice mit dem kollidierenden Kopf die
    Fixrunde, rote Tests nur, wenn die Einheit eine einzige Slice ist.
