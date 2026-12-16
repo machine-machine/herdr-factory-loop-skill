@@ -86,6 +86,8 @@ elif cmd == "pane run":
                          "cwd": "", "agent_session": {"value": m[1] if m else ""}})
     if " codex -m " in line:
         st["agents"][-1].update(agent="codex", agent_session={"value": "test-codex"})
+    elif " opencode --standalone " in line:
+        st["agents"][-1].update(agent="opencode", agent_session={"value": "ses_test"})
     save()
     out({})
 elif cmd == "pane close":

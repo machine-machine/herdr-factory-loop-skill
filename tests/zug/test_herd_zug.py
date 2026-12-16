@@ -20,10 +20,12 @@ _loader = importlib.machinery.SourceFileLoader("herd_zug", os.path.join(SCRIPTS,
 zugmod = importlib.util.module_from_spec(importlib.util.spec_from_loader("herd_zug", _loader))
 _loader.exec_module(zugmod)
 
-# pytest-artig: tests/*.t mit „rot“ fällt immer, mit „wackel“ nur beim ersten Mal je Datei
+# pytest-artig: tests/*.t mit „rot“ fällt immer, mit „wackel“ nur beim ersten Mal je Datei, mit „wackel2“ nur in den
+# ersten beiden Läufen; „paar <pfad>“ fällt, wenn <pfad> im Baum liegt; „stumm“ lässt den vollen Lauf ohne Abschluss enden
 T_SH = r"""echo "lauf $* TMPDIR=$TMPDIR" >> "$ZUG_RUNLOG"
 touch "$TMPDIR/spur"
 if [ -n "$ZUG_HOOK" ] && [ -f "$ZUG_HOOK" ]; then bash "$ZUG_HOOK"; rm -f "$ZUG_HOOK"; fi
+if [ "$1" != --retry ] && grep -q stumm tests/*.t; then echo "kaputt"; exit 2; fi
 if [ "$1" = --retry ]; then shift; files=""; for t in "$@"; do files="$files ${t%%::*}"; done
 else files=$(ls tests/*.t); fi
 fail=0; pass=0; err=0; code=0
@@ -31,6 +33,11 @@ for f in $files; do
   if grep -q abbruch "$f"; then code=3; pass=$((pass+1))
   elif grep -q fehler "$f"; then echo "ERROR $f::test - fixture"; err=$((err+1))
   elif grep -q rot "$f"; then echo "FAILED $f::test - boom"; fail=$((fail+1))
+  elif grep -q '^paar ' "$f"; then need=""; while read -r k v; do [ "$k" = paar ] && need=$v; done < "$f"
+    if [ -e "$need" ]; then echo "FAILED $f::test - paar"; fail=$((fail+1)); else pass=$((pass+1)); fi
+  elif grep -q wackel2 "$f"; then st="$ZUG_STATE/$(basename "$f").n"; c=0; [ -f "$st" ] && c=$(cat "$st")
+    c=$((c+1)); echo $c > "$st"
+    if [ $c -le 2 ]; then echo "FAILED $f::test - wackel2"; fail=$((fail+1)); else pass=$((pass+1)); fi
   elif grep -q wackel "$f" && [ ! -e "$ZUG_STATE/$(basename "$f")" ]; then
     touch "$ZUG_STATE/$(basename "$f")"; echo "FAILED $f::test - wackel"; fail=$((fail+1))
   else pass=$((pass+1)); fi
@@ -133,11 +140,10 @@ class Zug(Base):
     def test_clean_train_one_run_per_repo_and_one_package(self):
         self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
         self.mk("b", {"acme-api": {"tests/b.t": "ok\n"}, "acme-ui": {"b.tsx": "b\n"}})
-        self.mk("c", {"acme-ui": {"c.tsx": "c\n"}})
         api_main, ui_main = self.w.main_sha("acme-api"), self.w.main_sha("acme-ui")
         rc, out, err = self.zug()
         self.assertEqual(rc, 0, out + err)
-        for s in "abc":
+        for s in "ab":
             self.assertEqual(self.phase(s), "merged", s)
         # je Repo: einmal main, einmal main + alle Köpfe (alt.t ist schon auf main rot und hält nichts auf)
         self.assertEqual(len([r for r in self.runs() if not r.startswith("lauf --retry")]), 2, self.runs())
@@ -147,12 +153,12 @@ class Zug(Base):
         self.assertEqual(sorted(ev["main"]), [f"acme-api@{api_main}", f"acme-ui@{ui_main}"])
         self.assertEqual(len(ev["prs"]), 2)
         hdr = he.task_header(self.w.herd, "a")
-        self.assertEqual(sorted(hdr["together_with"]), ["b", "c"])
+        self.assertEqual(sorted(hdr["together_with"]), ["b"])
         merges = self.w.calls(["pr", "merge"])
-        self.assertEqual(len(merges), 4)
+        self.assertEqual(len(merges), 3)
         # API vor UI, ein einziger herd-merge-Lauf
         repos = [c[c.index("--repo") + 1] for c in merges]
-        self.assertEqual(repos, ["acme/acme-api", "acme/acme-api", "acme/acme-ui", "acme/acme-ui"])
+        self.assertEqual(repos, ["acme/acme-api", "acme/acme-api", "acme/acme-ui"])
         with open(os.path.join(self.w.herd, "herd-merge.log")) as f:
             self.assertEqual(len(f.readlines()), 1)
 
@@ -192,13 +198,15 @@ class Zug(Base):
         self.assertEqual(self.phase("p"), "merged")
         self.assertEqual(self.phase("q"), "review_ok")  # zurückgestellt, nicht bestraft
         self.assertIn("zurückgestellt q", self.log())
-        # im nächsten Zug kollidiert q mit dem neuen main → Befund; ein Konflikt ist mechanisch → Fixrunde von selbst
+        # im nächsten Zug kollidiert q mit dem neuen main → sofort fix_queued mit prio=0 und restack, ohne Befund
         rc, out, err = self.zug()
         evs = [e for e in he.read(self.w.herd) if e["slice"] == "q"]
-        self.assertEqual([e["phase"] for e in evs[-2:]], ["review_befund", "fix_queued"], out + err)
-        self.assertIn("Konflikt mit main", evs[-2]["note"])
-        self.assertEqual(evs[-1]["by"], "merge")
-        self.assertTrue(evs[-1]["befunde_file"].endswith(evs[-2]["befunde_file"]))
+        self.assertEqual([e["phase"] for e in evs[-2:]], ["review_ok", "fix_queued"], out + err)
+        last = evs[-1]
+        self.assertEqual((last["by"], last["prio"], last["restack"]), ("merge", 0, True))
+        self.assertIn("Konflikt mit main", last["note"])
+        with open(last["befunde_file"]) as f:
+            self.assertIn("acme-api#2 (acme-api)", f.read())
         self.assertIn("HERD_ORCH_PANE fehlt", self.log())   # no pane to wake in the test: logged only
 
     def test_auto_fix_max_zero_leaves_the_finding_to_the_orchestrator(self):
@@ -369,6 +377,20 @@ class Vorrang(Base):
                        "", None, None)
         self.assertEqual(z.parallel()[0], "")
 
+    def test_parallel_three_steps(self):
+        free = zugmod.mem_available_mb()
+        big = free + 10 ** 6
+        z = zugmod.Zug(self.w.herd, zugmod.load_config_dict(dict(self.cfg, parallel={
+            "high_mb": big, "mid_mb": 0, "mid": 5, "serial_below_mb": 0})), "", None, None)
+        self.assertEqual(z.parallel()[0], "-n 5")
+        z = zugmod.Zug(self.w.herd, zugmod.load_config_dict(dict(self.cfg, parallel={
+            "high_mb": big, "mid_mb": big, "mid": 5, "serial_below_mb": 0})), "", None, None)
+        self.assertEqual(z.parallel()[0], "-n 3")
+        z = zugmod.Zug(self.w.herd, zugmod.load_config_dict(dict(self.cfg, parallel={"high_mb": 0, "high": 8,
+                                                                                    "mid_mb": 0, "mid": 5})), "", None,
+                       None)
+        self.assertEqual(z.parallel()[0], "-n 8")
+
     def test_suite_slot_shared_and_n6_when_memory_free(self):
         lock = os.path.join(self.w.tmp, "suite.lock")
         held = open(lock, "a")
@@ -456,7 +478,232 @@ class Aufruf(Base):
         self.assertIn("Partner d ist accepted", self.log())
 
 
+class Diagnose(Base):
+    """Neues Rot: nur die roten Tests laufen noch, je Einheit auf eigenem Baum, dann Paare, dann Gegenprobe."""
+
+    def full_runs(self):
+        return [r for r in self.runs() if not r.startswith("lauf --retry")]
+
+    def test_one_culprit_found_with_red_tests_only(self):
+        for s in "abd":
+            self.mk(s, {"acme-api": {f"tests/{s}.t": "ok\n"}})
+        self.mk("c", {"acme-api": {"tests/c.t": "rot\n"}})
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("c"), "review_befund")
+        self.assertIn("tests/c.t::test", he.last(self.w.herd, "c")["note"])
+        for s in "abd":
+            self.assertEqual(self.phase(s), "merged", s)
+        # main und einmal alle zusammen — keine Hälfte mit der vollen Suite, kein zweiter Volllauf (c brachte nur Tests)
+        self.assertEqual(len(self.full_runs()), 2, self.runs())
+        self.assertIn("c allein rot", self.log())
+        diag = [r for r in self.runs() if "_zug.d" in r]
+        self.assertTrue(diag and all(r.startswith("lauf --retry tests/c.t::test") for r in diag), self.runs())
+        for i in (1, 2, 3):
+            self.assertTrue(os.path.isdir(os.path.join(self.w.tmp, "zugwt", "acme-api", f"_zug.d{i}")))
+
+    def test_pair_red_only_together_takes_the_later_one_out(self):
+        self.mk("p", {"acme-api": {"tests/pq.t": "from lib import q\npaar lib/q.py\n"}})
+        self.mk("r", {"acme-api": {"tests/r.t": "ok\n"}})
+        self.mk("q", {"acme-api": {"lib/q.py": "x = 1\n"}})
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("q"), "review_befund", self.log())
+        ev = he.last(self.w.herd, "q")
+        self.assertIn("nur zusammen mit p", ev["note"])
+        self.assertIn("tests/pq.t::test", ev["note"])
+        self.assertEqual(self.phase("p"), "merged")
+        self.assertEqual(self.phase("r"), "merged")
+        self.assertIn("Paar p + q rot", self.log())
+        # q änderte Code außerhalb der Tests: für den Rest ein Volllauf wie bisher
+        self.assertEqual(len(self.full_runs()), 3, self.runs())
+
+    def test_red_only_under_load_is_flaky_listed_and_the_train_goes_on(self):
+        inbox = os.path.join(self.w.tmp, "post", "eingang")
+        self.w.env.update(HERD_ORCH_INBOX=inbox)
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        self.mk("w", {"acme-api": {"tests/w.t": "wackel2\n"}})
+        rc, out, err = self.zug(cfg={"ruhig_warten_s": 0})
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("w"), "merged", self.log())
+        self.assertEqual(self.phase("a"), "merged")
+        self.assertFalse([e for e in he.read(self.w.herd) if e["phase"] == "review_befund"])
+        with open(os.path.join(self.w.herd, "wackel-tests.txt")) as f:
+            row = f.read().strip().split("\t")
+        self.assertEqual(row[0], "tests/w.t::test")
+        self.assertTrue(row[2].startswith("zug-"))
+        with open(inbox) as f:
+            rows = [json.loads(ln) for ln in f]
+        self.assertEqual([r["art"] for r in rows], ["Wackler"])
+        self.assertIn("tests/w.t::test", rows[0]["text"])
+        self.assertIn("Gegenprobe Gesamtbaum seriell", self.log())
+
+    def test_abnormal_exit_falls_back_to_bisection_with_full_runs(self):
+        for s in "ab":
+            self.mk(s, {"acme-api": {f"tests/{s}.t": "ok\n"}})
+        self.mk("x", {"acme-api": {"tests/x.t": "abbruch\n"}})
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("x"), "review_befund")
+        self.assertNotIn("Diagnose nur mit", self.log())
+        self.assertGreater(len(self.full_runs()), 2)
+
+    def test_triage_runs_beside_the_diagnosis_and_decides_nothing(self):
+        inbox = os.path.join(self.w.tmp, "post", "eingang")
+        self.w.env.update(HERD_ORCH_INBOX=inbox, OPENAI_API_KEY="nie-weitergeben")
+        seen = os.path.join(self.w.tmp, "triage-env")
+        cmd = f'cat {{prompt}}; echo "key=$OPENAI_API_KEY" > {seen}'
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        self.mk("c", {"acme-api": {"tests/c.t": "rot\n"}})
+        rc, out, err = self.zug(cfg={"triage_cmd": cmd})
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("c"), "review_befund")
+        self.assertEqual(self.phase("a"), "merged")
+        tri = [f for f in os.listdir(self.w.herd) if f.endswith(".triage.md")]
+        self.assertEqual(len(tri), 1, os.listdir(self.w.herd))
+        with open(os.path.join(self.w.herd, tri[0])) as f:
+            text = f.read()
+        self.assertIn("tests/c.t::test", text)
+        self.assertIn("### acme-api#", text)          # die Diffs der Einheiten
+        self.assertIn("du bist beratend", text.lower())
+        with open(seen) as f:
+            self.assertEqual(f.read().strip(), "key=")
+        with open(inbox) as f:
+            arts = sorted(json.loads(ln)["art"] for ln in f)
+        self.assertEqual(arts, ["Befund", "Triage"])
+        # kein Rest im Arbeitsordner der Triage
+        self.assertFalse([d for d in os.listdir(os.path.join(self.w.tmp, "zugwt", "acme-api")) if "triage" in d])
+
+
+class Spur(Base):
+    def test_ui_unit_merges_in_its_own_lane_despite_a_red_api(self):
+        self.mk("u", {"acme-ui": {"u.tsx": "u\n"}})
+        self.mk("x", {"acme-api": {"tests/x.t": "stumm\n"}})
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(self.phase("u"), "merged", self.log())
+        self.assertEqual(self.phase("x"), "review_ok")
+        log = self.log()
+        self.assertIn("STOPP", log)
+        self.assertLess(log.index("gemergt: u"), log.index("acme-api: Prüfung mit x"))
+        ok = [e for e in he.read(self.w.herd) if e["slice"] == "u" and e["phase"] == "review_ok"][-1]
+        self.assertTrue(ok["run_id"].endswith("-schnell"))
+
+    def test_mixed_unit_rechecks_ui_on_the_new_main(self):
+        self.mk("u", {"acme-ui": {"u.tsx": "u\n"}})
+        self.mk("m", {"acme-api": {"tests/m.t": "ok\n"}, "acme-ui": {"m.tsx": "m\n"}})
+        ui_main0 = self.w.main_sha("acme-ui")
+        rc, out, err = self.zug()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("u"), "merged")
+        self.assertEqual(self.phase("m"), "merged")
+        # m wurde in der UI gegen den main nach u geprüft, sonst lehnte herd-merge es als veraltet ab
+        ok = [e for e in he.read(self.w.herd) if e["slice"] == "m" and e["phase"] == "review_ok"][-1]
+        ui = [x for x in ok["main"] if x.startswith("acme-ui@")]
+        self.assertEqual(len(ui), 1)
+        self.assertNotEqual(ui[0], f"acme-ui@{ui_main0}")
+        with open(os.path.join(self.w.herd, "herd-merge.log")) as f:
+            self.assertEqual(len(f.readlines()), 2)   # zwei Spuren, zwei herd-merge-Läufe
+
+
+class Konfig(Base):
+    def test_config_reread_every_round(self):
+        mark = os.path.join(self.w.tmp, "after.log")
+        halt = os.path.join(self.w.herd, "herd-zug.halt")
+        cfg_path = os.path.join(self.w.herd, "zug.json")
+        zwei = os.path.join(self.w.tmp, "zwei.sh")
+        with open(zwei, "w") as f:
+            f.write(f'echo "zwei $1" >> {mark}; touch {halt}\n')
+        neu = os.path.join(self.w.tmp, "neu.json")
+        with open(neu, "w") as f:
+            json.dump(dict(self.cfg, after_merge=f"bash {zwei} {{slice}}"), f)
+        eins = os.path.join(self.w.tmp, "eins.sh")
+        with open(eins, "w") as f:
+            f.write(f'echo "eins $1" >> {mark}; cat {neu} > {cfg_path}; echo b >> {self.slices_file}\n')
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        self.mk("b", {"acme-api": {"tests/b.t": "ok\n"}}, listed=False)
+        until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 120))
+        rc, out, err = self.zug("--loop", "--pause", "0.2", "--until", until,
+                                cfg={"after_merge": f"bash {eins} {{slice}}"})
+        self.assertEqual(rc, 3, out + err)
+        with open(mark) as f:
+            self.assertEqual(f.read().split("\n")[:2], ["eins a", "zwei b"])
+
+    def test_broken_config_keeps_the_previous_one(self):
+        cfg_path = os.path.join(self.w.herd, "zug.json")
+        hook = os.path.join(self.w.tmp, "kaputt.sh")
+        with open(hook, "w") as f:
+            f.write(f"echo '{{kaputt' > {cfg_path}\n")
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 15))
+        rc, out, err = self.zug("--loop", "--pause", "0.2", "--until", until, cfg={"after_merge": f"bash {hook}"})
+        self.assertEqual(rc, 3, out + err)
+        self.assertEqual(self.phase("a"), "merged")
+        self.assertEqual(self.log().count("unlesbar, bleibe bei der vorigen"), 1, self.log())
+        self.assertIn("Ende (Zeitende)", self.log())
+
+
+class Schatten(Base):
+    def test_shadow_run_shares_nothing_and_sees_a_staged_red(self):
+        held = open(os.path.join(self.w.herd, "herd-zug.lock"), "w")
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)   # der laufende Zug
+        try:
+            src = self.cfg["repos"]["acme-api"]["src"]
+            probe = os.path.join(self.w.tmp, "probe")
+            self.w.sh(src, "git", "fetch", "-q", "origin")
+            self.w.sh(src, "git", "worktree", "add", "-q", "--detach", probe, "origin/main")
+            # lokaler Commit im Objektspeicher von src, nicht gepusht
+            with open(os.path.join(probe, "tests", "probe.t"), "w") as f:
+                f.write("rot\n")
+            self.w.sh(probe, "git", "add", "-A")
+            self.w.sh(probe, "git", "commit", "-qm", "gestellter Rotfall")
+            sha = self.w.sh(probe, "git", "rev-parse", "HEAD")
+            self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+            before = he.read(self.w.herd)
+            rc, out, err = self.zug("--check-only", "--baum-suffix", "_schatten", "--probe", f"rotfall=acme-api@{sha}",
+                                    go=None)
+            self.assertEqual(rc, 0, out + err)
+            with open(os.path.join(self.w.herd, "herd-zug_schatten.log")) as f:
+                log = f.read()
+            self.assertIn("BEFUND probe:rotfall", log)
+            self.assertIn("tests/probe.t::test", log)
+            self.assertIn("nur geprüft: sauber a", log)
+            self.assertFalse(os.path.exists(os.path.join(self.w.herd, "herd-zug.log")))
+            self.assertTrue(os.path.exists(os.path.join(self.w.herd, "herd-zug_schatten.state.json")))
+            root = os.path.join(self.w.tmp, "zugwt", "acme-api")
+            self.assertTrue(os.path.isdir(os.path.join(root, "_zug_schatten")))
+            self.assertTrue(os.path.isdir(os.path.join(root, "_zug_schatten.d1")))
+            self.assertFalse(os.path.exists(os.path.join(root, "_zug")))
+            self.assertEqual(he.read(self.w.herd), before)
+            self.assertEqual(self.w.calls(["pr", "merge"]), [])
+        finally:
+            held.close()
+
+    def test_probe_needs_check_only(self):
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        rc, out, err = self.zug("--probe", "x=acme-api@abcdef1")
+        self.assertEqual(rc, 2)
+        self.assertIn("--check-only", err)
+
+
 class Mechanisch(unittest.TestCase):
+    def test_test_files_and_imports(self):
+        self.assertTrue(zugmod.is_test_file("tests/api/test_x.py"))
+        self.assertTrue(zugmod.is_test_file("src/foo/bar.test.ts"))
+        self.assertFalse(zugmod.is_test_file("tests/conftest.py"))
+        self.assertFalse(zugmod.is_test_file("src/gst_gen_api/x.py"))
+        d = self.enterContext(__import__("tempfile").TemporaryDirectory())
+        os.makedirs(os.path.join(d, "tests", "aga"))
+        with open(os.path.join(d, "tests", "aga", "test_v.py"), "w") as f:
+            f.write("import json\nfrom gst_gen_api.aga import vorschlag as v\nfrom . import hilfe\n")
+        imp = zugmod.imported_paths(d, "tests/aga/test_v.py")
+        t = "tests/aga/test_v.py"
+        self.assertTrue(zugmod.touches({"src/gst_gen_api/aga/vorschlag.py"}, t, imp))
+        self.assertTrue(zugmod.touches({"tests/aga/hilfe.py"}, t, imp))
+        self.assertTrue(zugmod.touches({"tests/conftest.py"}, t, imp))
+        self.assertFalse(zugmod.touches({"other/conftest.py"}, t, imp))
+        self.assertFalse(zugmod.touches({"src/gst_gen_api/karte.py"}, t, imp))
+
     def test_only_conflicts_and_configured_test_files_are_mechanical(self):
         m = zugmod.mechanisch
         self.assertEqual(m("Konflikt mit main abc", {"acme-api#2 (acme-api)"}), "Konflikt mit main")

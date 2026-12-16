@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """herd-limits — the one start budget for herd workers AND review agents (docs/herd-flow-v2.md §4).
 
-  herd-limits [<herd>] [--anchor PANE] [--plus N] [--json]
+  herd-limits [<herd>] [--anchor PANE] [--plus N] [--ignore-load] [--json]
   herd-limits --selftest
 
 Exit 0 = a slot is free, 1 = no slot (the reasons are printed), 2 = usage error / herdr unreadable.
@@ -24,7 +24,8 @@ What counts as a used slot:
     30 min). If <anchor>.agents is a plain file instead, its content is taken as the count. Plain
     subagents of the orchestrator (in-process, no TUI) do not count.
   - `--plus N`: starts already decided but not yet visible in herdr.
-The anchor is --anchor, else HERD_ANCHOR, HERD_ORCH_PANE, HERDR_PANE_ID.
+The anchor is --anchor, else HERD_ANCHOR, HERD_ORCH_PANE, HERDR_PANE_ID. --ignore-load drops only the load limit
+(herd-watch for a prio-0 restack); slots and free memory still apply.
 Test hooks: HERD_LIMITS_MEMINFO / HERD_LIMITS_LOADAVG replace /proc/meminfo and /proc/loadavg.
 """
 import glob
@@ -133,7 +134,7 @@ def load1():
         return float(f.read().split()[0])
 
 
-def check(herd=None, anchor=None, plus=0):
+def check(herd=None, anchor=None, plus=0, ignore_load=False):
     """dict with the measurement and `ok`/`reasons`; raises RuntimeError when herdr cannot be read."""
     max_slots, min_free, max_load = limits(herd)
     label = os.environ.get("HERD_SPAWN_TAB")
@@ -147,7 +148,7 @@ def check(herd=None, anchor=None, plus=0):
         reasons.append(f"all {max_slots} slots used")
     if mb < min_free:
         reasons.append(f"only {mb} MB free (min {min_free})")
-    if load >= max_load:
+    if load >= max_load and not ignore_load:
         reasons.append(f"load {load:.2f} >= {max_load}")
     return {"ok": not reasons, "used": used, "max": max_slots, "workers": len(workers), "review": reviews,
             "plus": plus, "free_mb": mb, "min_free_mb": min_free, "load": load, "max_load": max_load,
@@ -169,7 +170,7 @@ def main(argv):
                             "test_spawnwatch.py")
         return subprocess.call([sys.executable, test, "-k", "Limits"])
     herd = anchor = None
-    plus, as_json = 0, False
+    plus, as_json, ignore_load = 0, False, False
     rest = list(argv)
     while rest:
         a = rest.pop(0)
@@ -179,6 +180,8 @@ def main(argv):
             plus = int(rest.pop(0))
         elif a == "--json":
             as_json = True
+        elif a == "--ignore-load":
+            ignore_load = True
         elif not a.startswith("-") and herd is None:
             herd = a
         else:
@@ -187,7 +190,7 @@ def main(argv):
     anchor = anchor or os.environ.get("HERD_ANCHOR") or os.environ.get("HERD_ORCH_PANE") or \
         os.environ.get("HERDR_PANE_ID") or None
     try:
-        r = check(herd, anchor, plus)
+        r = check(herd, anchor, plus, ignore_load)
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
         print(f"herd-limits: cannot measure ({e}) — treating as no slot", file=sys.stderr)
         return 2

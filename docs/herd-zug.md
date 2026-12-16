@@ -15,6 +15,11 @@ Slices veraltet, und die nächste Nachprüfung beginnt von vorn.
 Der Zug prüft je Repo einmal main (meist aus dem Cache) und einmal main + alle PR-Köpfe. Vier API-Slices kosten so
 zwei Suiten statt acht.
 
+16.12.: Bei neuem Rot lief die Halbierung je Hälfte die volle API-Suite (26–30 min). Der Zug von 17:50Z brachte so in
+2,5 h keinen Merge bei 20 mergefertigen Slices, und mehrere Rote ließen sich nur unter Last nachstellen. Seitdem laufen
+bei Rot nur noch die roten Tests (siehe „Rot-Diagnose“), reine UI-Slices fahren in einer eigenen Spur, und ein Konflikt
+mit main geht sofort als Restack an einen Worker.
+
 ## Was ein Zug tut
 
 1. **Sammeln.** Mitfahren dürfen Slices, die in der Slice-Liste stehen (dort stehen nur Slices mit Merge-Wort;
@@ -30,13 +35,18 @@ zwei Suiten statt acht.
    wird frisch gefahren; dabei wird jeder rote Test einmal einzeln wiederholt, damit ein Wackler nicht in den Cache
    gerät. Danach werden alle PR-Köpfe mit `--no-ff` dazugemergt und die Suite läuft noch einmal. **Neu rot** heißt:
    rot mit den PRs, nicht rot auf main, und auch bei einer einzelnen Wiederholung noch rot.
-3. **Konflikte.** Kollidiert ein PR-Kopf schon mit main allein, ist das ein Befund. Kollidiert er nur mit anderen
-   PRs des Zugs, wird er zurückgestellt: Er bleibt `review_ok` und fährt im nächsten Zug auf dem neuen main.
-4. **Bisektion bei Rot.** Der Zug halbiert die Liste, bis er die Einheit findet, die das Rot bringt. Diese geht
-   über `review_running` auf `review_befund` und bekommt eine Befunddatei `<slice>.befunde-zug-<lauf>.md` mit den
-   neu roten Tests. Der Rest fährt weiter. Hat die Einheit PRs in mehreren Repos, verlässt sie den Zug in allen;
-   ein schon sauberes Repo wird dann ohne sie neu geprüft. Lässt sich das Rot keiner Einheit zuordnen (es entsteht
-   nur im Zusammenspiel oder wackelt), hält der Zug an und schreibt nichts.
+3. **Konflikte.** Kollidiert ein PR-Kopf schon mit main allein, schreibt der Zug für die Slice mit diesem Kopf sofort
+   `fix_queued` (`--by merge`) mit `befunde_file`, `prio=0` und `restack=true`, ohne Umweg über `review_befund`
+   (siehe „Restack“). Nach `auto_fix.max` solchen Runden wird es wieder ein Befund für den Orchestrator. Kollidiert
+   ein Kopf nur mit anderen PRs des Zugs, wird er zurückgestellt: Er bleibt `review_ok` und fährt im nächsten Zug
+   auf dem neuen main.
+4. **Diagnose bei Rot.** Der Zug sucht die Einheit, die das Rot bringt, und lässt dabei nur die roten Prüfpunkte
+   laufen (siehe „Rot-Diagnose“). Die schuldige Einheit geht über `review_running` auf `review_befund` und bekommt
+   eine Befunddatei `<slice>.befunde-zug-<lauf>.md` mit den neu roten Tests. Der Rest fährt weiter. Hat die Einheit
+   PRs in mehreren Repos, verlässt sie den Zug in allen. Ein schon sauberes Repo wird ohne sie nur dann neu geprüft,
+   wenn sie dort mehr als Tests geändert hat. Rot, das sich nur im Gesamtbaum unter Last zeigt, ist ein Wackler: Er
+   kommt auf die Wackel-Liste, und der Zug fährt ohne Befund weiter. Lässt sich Rot auch bei geringer Last im
+   Gesamtbaum nachstellen, aber keiner Einheit zuordnen, hält der Zug an und schreibt nichts.
 5. **main bewegt?** Vor dem Schreiben holt der Zug main noch einmal. Hat sich main während der Prüfung bewegt
    (09.12.: #600 landete mitten im Hand-Zug, und herd-merge lehnte danach alles als veraltet ab), prüft er das
    betroffene Repo neu, höchstens `main_moved_retries` Mal (Vorgabe 2).
@@ -52,12 +62,72 @@ zwei Suiten statt acht.
    Sonst gilt `herdr agent prompt $HERD_ORCH_PANE`, ohne Pane nur das Log.
    Ist der Befund mechanisch (siehe `auto_fix`), schreibt er selbst
    `fix_queued` mit der Befunddatei (`--by merge`), höchstens `auto_fix.max` Mal je Slice; herd-watch setzt den
-   Worker dann fort. In einem Paket bekommt bei einem Konflikt nur die Slice mit dem kollidierenden Kopf die
-   Fixrunde, rote Tests nur, wenn die Einheit eine einzige Slice ist.
+   Worker dann fort. Rote Tests in den Dateien aus `auto_fix.tests` gelten nur als mechanisch, wenn die Einheit eine
+   einzige Slice ist. Wackler, Restacks und Triage-Ergebnisse gehen mit `art` „Wackler“, „Restack“ bzw. „Triage“
+   in dieselbe Inbox.
 8. **Cache.** Für den geprüften Baum (main + alle Köpfe) wird gemerkt, was dort und schon auf main rot war. Nach
    dem Squash-Merge ist genau das der neue main, und der nächste Zug spart sich den main-Lauf. Das gilt für jedes
    Repo, auch für die UI (rote Prüfpunkte sind dort `tsc` bzw. `lint`). Format und Ordner sind dieselben wie bei
    `reprobe.sh` (`~/.m2herd/state/reprobe-cache/<repo>/<baum>.rot`), beide nutzen also denselben Cache.
+
+## Rot-Diagnose
+
+Ist nach dem Gesamtlauf (main + alle Köpfe eines Repos) etwas neu rot und auch bei der einzelnen Wiederholung im
+Gesamtbaum noch rot, laufen von da an **nur die roten Prüfpunkte**: rote Test-IDs mit dem `retry`-Befehl des
+pytest-Rezepts, rote Prüfungen ohne Testliste (UI: `tsc`, `lint`) als Ganzes. Dafür hat jedes Repo eigene Bäume
+`<worktree_root>/<repo>/_zug.d1` … `_zug.d<diagnose_plaetze>`, mit behaltenem venv bzw. `node_modules` wie `_zug`.
+Bis zu `diagnose_plaetze` (Vorgabe 3) Läufe gehen gleichzeitig. Eine Test-ID, deren Datei im geprüften Baum fehlt
+(ein anderer PR bringt sie mit), gilt dort als nicht rot.
+
+1. **main allein.** Was schon auf main rot ist, war nie neu (der Cache war veraltet): Es kommt zu den roten Punkten
+   von main.
+2. **Jede Einheit allein,** main + Einheit, parallel. Wer das Rot so wiederholt, bekommt den Befund.
+3. **Paare.** Bleibt Rot übrig, prüft der Zug Paare der Einheiten, deren Diff die Datei eines roten Tests, eine
+   conftest.py darüber oder ein vom Test importiertes Modul ändert (höchstens `diagnose_paare_max`, Vorgabe 15).
+   Ist ein Paar rot, verlässt die spätere Einheit den Zug („nur zusammen mit …“ im Befund); die frühere fährt weiter.
+4. **Gegenprobe.** Bleibt immer noch Rot übrig, wartet der Zug, bis die Last unter `ruhig_last` liegt (Vorgabe:
+   Zahl der Kerne; höchstens `ruhig_warten_s`, Vorgabe 600 s), und lässt die roten Prüfpunkte seriell im Gesamtbaum
+   laufen. Sind sie dort grün, ist das ein **Wackler**: eine Zeile je Test in `<herd>/wackel-tests.txt`
+   (Test, Zeit, Lauf, Repo, durch Tabulatoren getrennt) und eine Meldung in die Inbox. Der Zug fährt ohne Befund
+   weiter.
+5. **Halbierung.** Ist das Rot im Gesamtbaum auch bei geringer Last da, halbiert der Zug wie früher, aber ebenfalls
+   nur mit den roten Prüfpunkten.
+
+Lässt sich ein roter Punkt nicht allein wiederholen (pytest bricht mit einem Exit außer 0/1 ab), halbiert der Zug
+wie vor dem 16.12. mit vollen Läufen.
+
+**Nach dem Entfernen** der Schuldigen genügt für den Rest ein Lauf der roten Prüfpunkte, und der volle Lauf, der
+sonst grün war, bleibt gültig. Hat eine entfernte Einheit in diesem Repo Dateien außerhalb der Tests geändert,
+läuft für den Rest die volle Suite wie bisher. Als Test zählt eine Datei unter `tests/`, `test/` oder `__tests__/`
+oder mit dem Namen `test_*.py`, `*_test.py`, `*.test.*`, `*.spec.*`; `conftest.py` zählt nicht, weil eine Fixture
+fremde Tests ändert.
+
+**Triage (beratend).** Ist `triage_cmd` gesetzt, startet der Zug zu Beginn der Diagnose daneben einen Lese-Agenten.
+`{prompt}` im Befehl ist eine Datei mit den roten Tests, dem Fehlertext des Gesamtlaufs und den Diffs der Einheiten.
+Die Ausgabe landet in `<herd>/<lauf>.triage.md`, ein Hinweis geht in die Inbox. Die Triage entscheidet nichts, und der
+Zug wartet nicht auf sie. Der Befehl läuft im Hauptcheckout ohne `OPENAI_*` (nur Plan, nie API) und wird nach
+`triage_timeout_s` (1200 s) abgebrochen. Vorlage: `opencode run --standalone --archived --agent plan -m
+openai/gpt-6.3-astra --file {prompt} '…'` (der Agent `plan` darf nichts ändern).
+
+## Spur je Repo
+
+Eine Einheit ist mergefertig, wenn alle **ihre** Repos grün sind. Einheiten, die nur schnelle Repos berühren, fahren
+in einer eigenen Spur vorweg: Prüfen, review_ok und ein eigener `herd-merge`-Lauf, ohne auf die API-Suite zu warten.
+Schnell ist ein Repo, dessen Prüfungen keinen Testplatz brauchen (kein `"slot": true`), in herde-aga-r3 also
+gst-gen-ui. Danach fährt die volle Spur mit den übrigen Einheiten. Sie holt main neu und prüft eine UI-Änderung
+einer gemischten Einheit gegen den main nach der schnellen Spur, sonst lehnte herd-merge sie als veraltet ab.
+Pakete aus `together_with` bleiben eine Einheit. Die Lauf-ID der Spuren endet dann auf `-schnell` bzw. `-voll`. Hält
+eine Spur an (Stopp), fährt die andere trotzdem; der Zug meldet den Stopp danach.
+
+## Restack nach Konflikt mit main
+
+Der Zug schreibt `fix_queued` mit `prio=0`, `restack=true` und der Befunddatei. herd-watch startet eine Slice mit
+`prio` 0 vor allen anderen. Die Last-Grenze gilt dafür nicht (`herd-limits --ignore-load`), Plätze und freier
+Speicher schon. herd-spawn startet dafür eine **neue** opencode-Sitzung mit astra (`HERD_RESTACK_MODEL`, Vorgabe
+gpt-6.3-astra, effort medium) unter den opencode-Regeln (`~/.config/herd/codex-regeln.md`) im selben Worktree. Ihr
+Auftrag: main in den Zweig mergen, Konflikte lösen, die berührten Tests laufen lassen, pushen, nichts sonst.
+Die Claude-Sitzung des Workers bleibt; die nächste Fixrunde setzt sie fort. Liegt die OpenAI-Limit-Datei
+(`HERD_OPENAI_LIMIT`), setzt stattdessen der Worker selbst fort.
 
 ## Platte, Speicher, Testplatz
 
@@ -75,9 +145,12 @@ zwei Suiten statt acht.
 - **Testplatz:** Prüfungen mit `"slot": true` belegen einen Platz der Test-Sperre der Herde, also dieselben Dateien
   wie `suite-slot.sh` (`suite.lock`, `suite.lock.2`, …). `SUITE_SLOTS` und `SUITE_MIN_FREE_MB` liest der Zug je
   Runde neu aus `limits_env`.
-- **Vorrang:** `{parallel}` wird erst bestimmt, wenn der Testplatz da ist. Es wird `-n 6`, wenn mindestens
-  `parallel.high_mb` (12000) MB frei sind, sonst `-n 3`, und unter `serial_below_mb` (5000) wird seriell
-  geprüft. Auf die Nachprüfung warten die Merges, deshalb bekommt sie die Kerne, sobald der Speicher reicht.
+- **Vorrang:** `{parallel}` wird erst bestimmt, wenn der Testplatz da ist. Es wird `-n <high>` (Vorgabe 6), wenn
+  mindestens `parallel.high_mb` (12000) MB frei sind, `-n <mid>` ab `mid_mb` (nur wenn beide gesetzt sind), sonst
+  `-n <low>` (3), und unter `serial_below_mb` (5000) wird seriell geprüft. Auf die Nachprüfung warten die Merges,
+  deshalb bekommt sie die Kerne, sobald der Speicher reicht.
+- **Diagnose-Bäume:** je Repo bis zu `diagnose_plaetze` weitere Bäume `_zug.d<i>`; sie belegen keinen Testplatz,
+  weil sie nur einzelne Tests seriell laufen lassen. Je API-Baum ~0,9 G plus venv, angelegt erst beim ersten Rot.
 
 ## Konfiguration (`<herd>/zug.json`)
 
@@ -89,7 +162,10 @@ Vorlage mit den Rezepten für gst-gen-api, gst-gen-ui und artenschutz-ingest:
 | `worktree_root` | Ort der festen Bäume (`<root>/<repo>/_zug`) |
 | `cache_dir` | Cache der main-Läufe (wie reprobe.sh) |
 | `min_free_gb`, `disk_cleanup`, `disk_poll_s` | Plattenprüfung |
-| `parallel` | `high_mb`, `high`, `low`, `serial_below_mb` |
+| `parallel` | `high_mb`, `high`, `mid_mb`, `mid` (optional), `low`, `serial_below_mb` |
+| `diagnose_plaetze`, `diagnose_paare_max` | Bäume und Parallelität der Rot-Diagnose (3), höchstens so viele Paare (15) |
+| `ruhig_last`, `ruhig_warten_s` | Gegenprobe eines Wacklers erst unter dieser Last (Vorgabe: Kerne), höchstens so lange warten (600 s) |
+| `triage_cmd`, `triage_timeout_s` | beratender Lese-Agent bei Rot, `{prompt}` = Auftragsdatei; ohne `triage_cmd` keine Triage |
 | `slot` | `lock` (Pfad von Platz 1), `slots`, `min_free_mb`, `limits_env` (optional) |
 | `after_merge` | Shell-Befehl je gemergter Slice, `{slice}` wird ersetzt |
 | `auto_fix` | `max` (Vorgabe 2): so viele automatische Fixrunden je Slice für einen mechanischen Befund; `tests` (Vorgabe leer): Testdateien, deren Rot allein als mechanisch gilt (z. B. eine Routentabelle). Ein Konflikt mit main ist immer mechanisch. `max: 0` schaltet das ab |
@@ -101,8 +177,11 @@ Vorlage mit den Rezepten für gst-gen-api, gst-gen-ui und artenschutz-ingest:
 | `repos.<name>.prepare` | nach jedem Checkout |
 | `repos.<name>.checks[]` | `name`, `run`, optional `kind: "pytest"` (rot = `FAILED`- und `ERROR`-Zeilen, daher `-rfE`; ein Exit außer 0/1 ist zusätzlich ein eigener roter Punkt; ohne `N passed/failed/error` gilt der Lauf als nicht gelaufen → Stopp), `retry` mit `{tests}`, `slot` |
 
-Platzhalter in Befehlen: `{src}`, `{tmp}`, `{parallel}`, `{tests}`. Wörtliche geschweifte Klammern werden
-verdoppelt (`{{` `}}`).
+Platzhalter in Befehlen: `{src}`, `{tmp}`, `{parallel}`, `{tests}`, in `triage_cmd` `{prompt}`. Wörtliche geschweifte
+Klammern werden verdoppelt (`{{` `}}`).
+
+Die Datei wird **je Runde neu gelesen**: Eine geänderte Einstellung wirkt ab der nächsten Runde der Schleife, ohne
+Neustart. Ist sie gerade unlesbar, bleibt die vorige und das Log sagt es einmal.
 
 ## Aufruf
 
@@ -110,14 +189,24 @@ verdoppelt (`{{` `}}`).
     herd-zug <herd> --slices <liste> --check-only              # prüft wirklich, schreibt keine Phase, mergt nicht
     herd-zug <herd> --slices <liste> --go "<Wortlaut>"         # ein Zug
     herd-zug <herd> --slices <liste> --go "<Wortlaut>" --loop --until <ISO-Zeit> --halt <datei>
+    nice -n 10 herd-zug <herd> --slices <liste> --check-only --baum-suffix _schatten [--probe name=repo@sha]
 
 Die Schleife liest die Liste jede Runde neu. Eine Einheit, deren PR-Köpfe und main sich seit dem letzten Versuch
 nicht geändert haben, versucht sie nicht noch einmal (wie `merge-plan30h`: erst nach neuem review_ok oder neuem
 main). Nach einem Stopp, etwa weil pytest nicht lief, wartet sie `stop_pause_s`. Es fährt immer nur ein Zug je
 Herde (`<herd>/herd-zug.lock`); `herd-merge` hat seine eigene Sperre.
 
-Zum Lesen: `<herd>/herd-zug.log` (eine Zeile je Schritt), `<herd>/herd-zug.detail.log` (Ausgaben der
-Prüfläufe, je Runde neu) und `<herd>/herd-zug.state.json` (was gerade läuft, wer nicht mitfährt).
+Zum Lesen: `<herd>/herd-zug.log` (eine Zeile je Schritt, mit der Dauer jedes Laufs und der Diagnose),
+`<herd>/herd-zug.detail.log` (Ausgaben der Prüfläufe, je Runde neu) und `<herd>/herd-zug.state.json` (was gerade
+läuft, wer nicht mitfährt).
+
+**Schattenbetrieb.** `--baum-suffix <s>` gibt einem zweiten Zug eigene Bäume (`<repo>/_zug<s>`, `_zug<s>.d<i>`),
+eigene Dateien (`herd-zug<s>.log`, `.detail.log`, `.state.json`, `.lock`, `.halt`, `wackel-tests<s>.txt`) und
+damit eine eigene Sperre: Er läuft neben dem echten Zug, ohne etwas mit ihm zu teilen. Zusammen mit `--check-only`
+schreibt er keine Phase, mergt nicht und weckt niemanden. Den Cache teilt er nur, wenn `cache_dir` gleich bleibt;
+für einen Schattenlauf eine eigene `--config` mit eigenem `cache_dir` nehmen. `--probe name=repo@sha` (nur mit
+`--check-only`) lässt einen lokalen Commit ohne PR als Einheit mitfahren, etwa einen gestellten Rotfall aus einem
+eigenen Worktree des Hauptcheckouts (nicht gepusht).
 
 Exit: 0 gemergt oder nichts zu tun · 1 Stopp (Grund im Log) · 2 Aufruf falsch · 3 halt/Zeitende, auch in der
 Schleife. Halt-Datei und Zeitende werden auch direkt vor dem Schreiben der review_ok und vor `herd-merge` geprüft:
@@ -162,8 +251,12 @@ tut das nicht.
 
 ## Grenzen
 
-- Die Bisektion findet je Durchgang **eine** schuldige Einheit. Bringen zwei Einheiten je eigenes Rot, braucht der
-  Zug zwei Bisektionen, immer noch weniger Läufe als zwei Einzelketten.
+- Die Rot-Diagnose findet alle Einheiten, die ihr Rot allein bringen, in einem Durchgang. Paare sucht sie nur unter
+  den Einheiten, deren Diff die roten Tests oder ihre Importe berührt (Python-Importe, ohne sys.path-Auflösung);
+  sonst halbiert sie. Rot nur aus drei oder mehr Einheiten zugleich findet die Halbierung, wenn es auch bei geringer
+  Last bleibt.
+- Ein Wackler wird nicht korrigiert, nur gelistet. Wer die Liste abarbeitet, entscheidet der Orchestrator.
+- Die Triage ist nur ein Hinweis; ihr Ergebnis fließt in keine Entscheidung des Zugs ein.
 - Der Zug prüft dieselben Dinge wie `reprobe.sh`: API die volle Suite, UI `tsc` und `lint`. Ein Build oder
   Staging-Check kommt erst nach dem Merge.
 - Gestapelte PRs fahren nur mit, wenn ihr Elter gemergt ist oder mitfährt. Das Umhängen macht `herd-merge` wie

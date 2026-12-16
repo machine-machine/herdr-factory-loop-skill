@@ -4,7 +4,9 @@
   "cache_dir": "~/.m2herd/state/reprobe-cache",
   "min_free_gb": 8,
   "disk_cleanup": ["uv cache prune -q"],
-  "parallel": {"high_mb": 12000, "high": 6, "low": 3, "serial_below_mb": 5000},
+  "parallel": {"high_mb": 12000, "high": 8, "mid_mb": 9000, "mid": 5, "low": 3, "serial_below_mb": 5000},
+  "diagnose_plaetze": 3,
+  "triage_cmd": "opencode run --standalone --archived --agent plan -m openai/gpt-6.3-astra --file {prompt} 'Lies die angehängte Datei und antworte, wie sie es verlangt. Du liest nur.'",
   "slot": {
     "lock": "/workspace/.m2herd/dispatch/herde-aga-r3/suite.lock",
     "limits_env": "/workspace/.m2herd/dispatch/herde-aga-r3/limits.env",

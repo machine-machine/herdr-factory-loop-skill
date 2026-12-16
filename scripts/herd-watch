@@ -16,7 +16,9 @@ Runs until killed (one tick every HERD_WATCH_INTERVAL s, default 60); it never e
    HERD_ORCH_PANE (ohne beides nur Log). `reported`/`gone` einmal pro Runde, `blocked` einmal pro
    Blockade. Schlägt das Wecken fehl, folgt beim nächsten Durchlauf ein neuer Versuch.
 2. Starts at most one slice per tick (each start is a memory spike; herdr also needs a moment to show
-   the new agent to herd-limits): `fix_queued` first (oldest first, resumed in their session), then
+   the new agent to herd-limits): a `fix_queued` with `prio` 0 first (the merge train's restack after a conflict
+   with main: started without the load limit — slots and free memory still apply), then the other `fix_queued`
+   (oldest first, resumed in their session), then
    `queued` (by `pos`, then age). A queued slice with `stacked_on` waits until every base slice is at
    least `accepted` (accepted, review_running, review_ok or merged). The budget is `herd-limits`. A start
    that fails stays queued: the error goes to the log and the slice is retried next tick, while the next
@@ -197,10 +199,11 @@ class Watch:
 
     # --- starting -----------------------------------------------------------------------------------------------
     def candidates(self, st):
-        fixq = sorted((ev.get("since") or "", s) for s, ev in st.items() if ev["phase"] == "fix_queued")
+        fixq = sorted((ev.get("prio") != 0, ev.get("since") or "", s) for s, ev in st.items()
+                      if ev["phase"] == "fix_queued")
         q = sorted(((ev.get("pos") if isinstance(ev.get("pos"), int) else 1 << 30), ev.get("since") or "", s)
                    for s, ev in st.items() if ev["phase"] == "queued")
-        return [(s, "fix_queued") for _, s in fixq] + [(s, "queued") for _, _, s in q]
+        return [(s, "fix_queued") for _, _, s in fixq] + [(s, "queued") for _, _, s in q]
 
     def gate(self, st, s, phase):
         """None when the slice may start, else the reason it waits."""
@@ -225,14 +228,20 @@ class Watch:
             if why:
                 waits.append(f"{s}: {why}")
                 continue
-            lim = subprocess.run([os.path.join(HERE, "herd-limits"), self.herd], capture_output=True, text=True)
+            prio0 = phase == "fix_queued" and st[s].get("prio") == 0
+            lim = subprocess.run([os.path.join(HERE, "herd-limits"), self.herd] + (["--ignore-load"] if prio0 else []),
+                                 capture_output=True, text=True)
             if lim.returncode != 0:
                 waits.append(f"{s}: {' '.join((lim.stdout + lim.stderr).split())}")
+                if prio0:
+                    continue   # no slot even without the load limit; the others may still be refused for load only
                 break   # no slot for anyone
             resume = phase == "fix_queued" or any(
                 e["slice"] == s and e["phase"] == "working" and e.get("session_id") for e in he.read(self.herd))
             env = dict(os.environ, HERD_SPAWN_BY="watch")
-            r = subprocess.run(self.spawn_cmd(s, resume), capture_output=True, text=True, env=env, timeout=600)
+            # the budget was just checked here (without the load limit for prio 0); herd-spawn would check load again
+            cmd = self.spawn_cmd(s, resume) + (["--no-limits"] if prio0 else [])
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
             if r.returncode == 0:
                 log(self.herd, f"STARTED {s} ({phase}{', resume' if resume else ''}): {r.stdout.strip()[-300:]}")
                 self.last_wait = None
