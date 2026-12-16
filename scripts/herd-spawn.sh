@@ -46,7 +46,8 @@
 # dir, $HERD_CODEX_DIRS (space separated) and the header `codex_dirs:` (comma separated). The prompt (written to
 # <herd>/<slice>.codex-prompt.md) carries the fixed rule block $HERD_CODEX_RULES (default
 # ~/.config/herd/codex-regeln.md), since Codex does not read CLAUDE.md. HERD_REPORT_PANE overrides where the
-# worker reports (default: the anchor; `-` = no report message). The Codex session id is read from herdr
+# worker reports (default: the anchor; `-` = no report message). Mit HERD_ORCH_INBOX meldet nur herd-watch.
+# The Codex session id is read from herdr
 # (agent_session, reported by the herdr codex hook) or the newest rollout in ~/.codex/sessions for the worktree;
 # --resume runs `codex resume <id>` (or `codex resume --last` in the worktree when no id was recorded).
 #
@@ -284,8 +285,14 @@ if [ "$agent" = codex ] || [ "$agent" = opencode ]; then
   report=${HERD_REPORT_PANE:-$anchor}
   if [ "$report" = - ]; then
     meldung="Keine Meldung (Probelauf) — der Bericht genügt."
+  elif [ -n "${HERD_ORCH_INBOX:-}" ]; then
+    meldung="Keine Pane-Meldung, auch bei Blockade. \`$slice.out.md\` und \`$slice.status.json\` genügen; herd-watch meldet dem Orchestrator. Als letzte Ausgabe \`TASK_DONE_$slice\`."
   else
     meldung="\`herdr agent prompt $report \"HERD $slice: done <PR-Link(s)>\"\` (bzw. \`HERD $slice: blocked: <Grund>\`), genau eine Zeile, nur an diese Pane. Danach als letzte Ausgabe \`TASK_DONE_$slice\`."
+  fi
+  # Fortgesetzte Sitzungen erhalten nur den Kurzprompt und kennen eventuell noch den alten Meldeweg.
+  if [ "$resume" = 1 ] && [ -n "${HERD_ORCH_INBOX:-}" ]; then
+    prompt="$prompt Für die Abgabe gilt jetzt: $meldung"
   fi
   # the rule block goes into the prompt itself: Codex and opencode do not read CLAUDE.md and must not skip it
   pfile="$herd/$slice.$agent-prompt.md"

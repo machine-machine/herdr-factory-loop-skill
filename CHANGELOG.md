@@ -7,8 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- **herd-zug: after a finding.** The train wakes the orchestrator (`herdr agent prompt $HERD_ORCH_PANE`, log only
-  without it) and queues an automatic fix round (`fix_queued --by merge` with the findings file) for a purely
+- **herd-inbox:** Mit `HERD_ORCH_INBOX` schreiben herd-watch und herd-zug ihre Meldungen in eine JSONL-Datei.
+  `herd-inbox follow` zeigt neue Meldungen, `tail` die letzten und `add` hängt eine an. Codex- und
+  opencode-Worker überlassen die Meldung herd-watch. Das Eingabefeld des Orchestrators bleibt frei.
+- **herd-zug: after a finding.** The train wakes the orchestrator and queues an automatic fix round
+  (`fix_queued --by merge` with the findings file) for a purely
   mechanical finding: a conflict with main, or red tests only in the files of `auto_fix.tests` (default none).
   At most `auto_fix.max` (default 2) per slice; `max: 0` turns it off.
 - **herd-board: merge train and counts.** Under the header "merge train until Fri 11:00Z" (de "Merge-Zug bis …")

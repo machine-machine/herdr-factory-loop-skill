@@ -38,7 +38,7 @@ class World:
                         GIT_COMMITTER_EMAIL="t@t")
         self.env.pop("HERD_BOARD_ORG", None)
         for k in ("HERD_MERGE_ORDER", "HERD_REGISTER", "HERD_MEMORY_DIR", "HERD_RULES_DIR", "HERD_ORCH_NAME",
-                  "HERD_ORCH_PANE", "HERD_CLASH_EXCLUDE"):
+                  "HERD_ORCH_PANE", "HERD_ORCH_INBOX", "HERD_CLASH_EXCLUDE"):
             self.env.pop(k, None)
         self._pr = {}
 
