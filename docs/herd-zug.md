@@ -28,7 +28,9 @@ mit main geht sofort als Restack an einen Worker.
    Nicht mit fahren, mit Grund im Log:
    - PR-Kopf seit dem Review geändert oder PR nicht offen: volles Review nötig;
    - ein Partner ist nicht `review_ok` oder steht nicht auf der Liste;
-   - `stacked_on` auf etwas, das weder gemergt ist noch mitfährt;
+   - `stacked_on` auf etwas, das weder gemergt ist noch mitfährt. Fährt die Basis mit, wird der Aufsatz mit ihr zu
+     einem Paket wie `together_with` (fällt die Basis heraus, fällt er mit; eine UI auf einer API-Basis fährt damit in
+     der vollen Spur);
    - kein Prüfrezept für ein Repo des Pakets;
    - `<slice>.merge-order` weicht von der des Zugs ab: fährt im nächsten Zug.
 2. **Prüfen, je Repo.** Der feste Arbeitsbaum wird auf main ausgecheckt. Der main-Lauf kommt aus dem Cache oder
@@ -76,7 +78,9 @@ Ist nach dem Gesamtlauf (main + alle Köpfe eines Repos) etwas neu rot und auch 
 Gesamtbaum noch rot, laufen von da an **nur die roten Prüfpunkte**: rote Test-IDs mit dem `retry`-Befehl des
 pytest-Rezepts, rote Prüfungen ohne Testliste (UI: `tsc`, `lint`) als Ganzes. Dafür hat jedes Repo eigene Bäume
 `<worktree_root>/<repo>/_zug.d1` … `_zug.d<diagnose_plaetze>`, mit behaltenem venv bzw. `node_modules` wie `_zug`.
-Bis zu `diagnose_plaetze` (Vorgabe 3) Läufe gehen gleichzeitig. Eine Test-ID, deren Datei im geprüften Baum fehlt
+Bis zu `diagnose_plaetze` (Vorgabe 3) Läufe gehen gleichzeitig. Jeder Lauf eines Repos mit `"slot": true` nimmt
+wie der Gesamtlauf einen Platz der Test-Sperre (im Log „Testplatz i/n (_zug.d1)“); sind weniger Plätze frei, laufen
+entsprechend weniger zugleich. Eine Test-ID, deren Datei im geprüften Baum fehlt
 (ein anderer PR bringt sie mit), gilt dort als nicht rot.
 
 1. **main allein.** Was schon auf main rot ist, war nie neu (der Cache war veraltet): Es kommt zu den roten Punkten
@@ -89,7 +93,9 @@ Bis zu `diagnose_plaetze` (Vorgabe 3) Läufe gehen gleichzeitig. Eine Test-ID, d
    Zahl der Kerne; höchstens `ruhig_warten_s`, Vorgabe 600 s), und lässt die roten Prüfpunkte seriell im Gesamtbaum
    laufen. Sind sie dort grün, ist das ein **Wackler**: eine Zeile je Test in `<herd>/wackel-tests.txt`
    (Test, Zeit, Lauf, Repo, durch Tabulatoren getrennt) und eine Meldung in die Inbox. Der Zug fährt ohne Befund
-   weiter.
+   weiter. Freisprechen kann nur ein Lauf mit Exit 0, der den Test auch fand. Lässt sich die Gegenprobe nicht fahren
+   (Konflikt beim Auschecken, git- oder Systemfehler), gilt nichts als Wackler: Der Zug halbiert wie vor dem 16.12.
+   mit vollen Läufen.
 5. **Halbierung.** Ist das Rot im Gesamtbaum auch bei geringer Last da, halbiert der Zug wie früher, aber ebenfalls
    nur mit den roten Prüfpunkten.
 
@@ -105,8 +111,9 @@ fremde Tests ändert.
 **Triage (beratend).** Ist `triage_cmd` gesetzt, startet der Zug zu Beginn der Diagnose daneben einen Lese-Agenten.
 `{prompt}` im Befehl ist eine Datei mit den roten Tests, dem Fehlertext des Gesamtlaufs und den Diffs der Einheiten.
 Die Ausgabe landet in `<herd>/<lauf>.triage.md`, ein Hinweis geht in die Inbox. Die Triage entscheidet nichts, und der
-Zug wartet nicht auf sie. Der Befehl läuft im Hauptcheckout ohne `OPENAI_*` (nur Plan, nie API) und wird nach
-`triage_timeout_s` (1200 s) abgebrochen. Vorlage: `opencode run --standalone --archived --agent plan -m
+Zug wartet nicht auf sie. Der Befehl läuft in einem eigenen Baum `<repo>/_zug<s>.triage-*/baum` auf genau dem geprüften
+Stand (main + Köpfe), nie im Live-Checkout, ohne `OPENAI_*` (nur Plan, nie API); der Baum wird danach entfernt. Nach
+`triage_timeout_s` (1200 s) wird er abgebrochen. Vorlage: `opencode run --standalone --archived --agent plan -m
 openai/gpt-6.3-astra --file {prompt} '…'` (der Agent `plan` darf nichts ändern).
 
 ## Spur je Repo
@@ -149,8 +156,8 @@ Die Claude-Sitzung des Workers bleibt; die nächste Fixrunde setzt sie fort. Lie
   mindestens `parallel.high_mb` (12000) MB frei sind, `-n <mid>` ab `mid_mb` (nur wenn beide gesetzt sind), sonst
   `-n <low>` (3), und unter `serial_below_mb` (5000) wird seriell geprüft. Auf die Nachprüfung warten die Merges,
   deshalb bekommt sie die Kerne, sobald der Speicher reicht.
-- **Diagnose-Bäume:** je Repo bis zu `diagnose_plaetze` weitere Bäume `_zug.d<i>`; sie belegen keinen Testplatz,
-  weil sie nur einzelne Tests seriell laufen lassen. Je API-Baum ~0,9 G plus venv, angelegt erst beim ersten Rot.
+- **Diagnose-Bäume:** je Repo bis zu `diagnose_plaetze` weitere Bäume `_zug.d<i>`; jeder Lauf darin nimmt einen
+  Testplatz wie der Gesamtlauf. Je API-Baum ~0,6 G plus venv, angelegt erst beim ersten Rot.
 
 ## Konfiguration (`<herd>/zug.json`)
 
@@ -202,7 +209,9 @@ läuft, wer nicht mitfährt).
 
 **Schattenbetrieb.** `--baum-suffix <s>` gibt einem zweiten Zug eigene Bäume (`<repo>/_zug<s>`, `_zug<s>.d<i>`),
 eigene Dateien (`herd-zug<s>.log`, `.detail.log`, `.state.json`, `.lock`, `.halt`, `wackel-tests<s>.txt`) und
-damit eine eigene Sperre: Er läuft neben dem echten Zug, ohne etwas mit ihm zu teilen. Zusammen mit `--check-only`
+damit eine eigene Sperre, dazu einen eigenen Klon `<repo>/_zug<s>.git` (bare, Objekte per alternates aus `src`)
+für fetch, Refs und Worktrees: Er läuft neben dem echten Zug, ohne Klon, Refs oder Live-Checkout mit ihm zu teilen;
+aus `src` liest er nur Dateien (`copy`, `{src}`). Die Test-Sperre teilt er bewusst. Zusammen mit `--check-only`
 schreibt er keine Phase, mergt nicht und weckt niemanden. Den Cache teilt er nur, wenn `cache_dir` gleich bleibt;
 für einen Schattenlauf eine eigene `--config` mit eigenem `cache_dir` nehmen. `--probe name=repo@sha` (nur mit
 `--check-only`) lässt einen lokalen Commit ohne PR als Einheit mitfahren, etwa einen gestellten Rotfall aus einem

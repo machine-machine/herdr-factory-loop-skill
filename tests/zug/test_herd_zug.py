@@ -22,10 +22,13 @@ _loader.exec_module(zugmod)
 
 # pytest-artig: tests/*.t mit „rot“ fällt immer, mit „wackel“ nur beim ersten Mal je Datei, mit „wackel2“ nur in den
 # ersten beiden Läufen; „paar <pfad>“ fällt, wenn <pfad> im Baum liegt; „stumm“ lässt den vollen Lauf ohne Abschluss enden
+# ZUG_EXKLUSIV: zwei --retry-Läufe zugleich hinterlassen „ueberlappt“ in $ZUG_RUNLOG.x
 T_SH = r"""echo "lauf $* TMPDIR=$TMPDIR" >> "$ZUG_RUNLOG"
 touch "$TMPDIR/spur"
 if [ -n "$ZUG_HOOK" ] && [ -f "$ZUG_HOOK" ]; then bash "$ZUG_HOOK"; rm -f "$ZUG_HOOK"; fi
 if [ "$1" != --retry ] && grep -q stumm tests/*.t; then echo "kaputt"; exit 2; fi
+if [ "$1" = --retry ] && [ -n "$ZUG_EXKLUSIV" ]; then
+  mkdir "$ZUG_STATE/busy" 2>/dev/null || echo ueberlappt >> "$ZUG_RUNLOG.x"; sleep 0.3; rm -rf "$ZUG_STATE/busy"; fi
 if [ "$1" = --retry ]; then shift; files=""; for t in "$@"; do files="$files ${t%%::*}"; done
 else files=$(ls tests/*.t); fi
 fail=0; pass=0; err=0; code=0
@@ -55,7 +58,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         w = self.w = World()
         sysbin = os.path.join(w.tmp, "sysbin")
-        for tool in ("bash", "sh", "grep", "ls", "touch", "rm", "basename", "cat", "mkdir", "echo"):
+        for tool in ("bash", "sh", "grep", "ls", "touch", "rm", "basename", "cat", "mkdir", "echo", "sleep", "pwd"):
             if shutil.which(tool) and not os.path.exists(os.path.join(sysbin, tool)):
                 os.symlink(os.path.realpath(shutil.which(tool)), os.path.join(sysbin, tool))
         for d in ("zugwt", "cache", "state"):
@@ -574,6 +577,47 @@ class Diagnose(Base):
         # kein Rest im Arbeitsordner der Triage
         self.assertFalse([d for d in os.listdir(os.path.join(self.w.tmp, "zugwt", "acme-api")) if "triage" in d])
 
+    def test_cross_check_that_cannot_run_acquits_nothing(self):
+        """Lässt sich die Gegenprobe nicht auschecken, gilt der Test nicht als Wackler: Halbierung wie vor der Diagnose."""
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        self.mk("w", {"acme-api": {"tests/w.t": "wackel2\n"}})
+        # zweiter Merge in einem Diagnose-Baum scheitert (nur die Gegenprobe mischt dort zwei Einheiten)
+        hook = os.path.join(self.cfg["repos"]["acme-api"]["src"], ".git", "hooks", "pre-merge-commit")
+        with open(hook, "w") as f:
+            f.write('#!/bin/sh\ncase "$PWD" in *_zug.d*) git rev-parse -q --verify HEAD^2 >/dev/null && exit 1;; '
+                    'esac\nexit 0\n')
+        os.chmod(hook, 0o755)
+        rc, out, err = self.zug(cfg={"ruhig_warten_s": 0})
+        log = self.log()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Gegenprobe lief nicht", log)
+        # wie vor der Diagnose: Halbierung mit vollen Läufen findet w (der Gesamtbaum war rot), Befund statt Wackler
+        self.assertEqual(self.phase("w"), "review_befund", log)
+        self.assertEqual(self.phase("a"), "merged")
+        self.assertFalse(os.path.exists(os.path.join(self.w.herd, "wackel-tests.txt")))
+        self.assertNotIn("WACKLER", log)
+
+    def test_each_diagnosis_run_takes_a_test_slot(self):
+        """Diagnose-Läufe nehmen je einen Platz der Test-Sperre; ist nur einer frei, laufen sie nacheinander."""
+        lock = os.path.join(self.w.tmp, "suite.lock")
+        held = [open(lock, "a"), open(lock + ".2", "a")]
+        for fd in held:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # zwei Worker-Suiten laufen
+        try:
+            for s in "abd":
+                self.mk(s, {"acme-api": {f"tests/{s}.t": "ok\n"}})
+            self.mk("c", {"acme-api": {"tests/base.t": "rot\n"}})   # der rote Test liegt in jedem Baum
+            self.w.env.update(ZUG_EXKLUSIV="1")
+            rc, out, err = self.zug(cfg={"slot": {"lock": lock, "slots": 3, "min_free_mb": 0}})
+            log = self.log()
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(self.phase("c"), "review_befund", log)
+            self.assertFalse(os.path.exists(self.runlog + ".x"), "Diagnose-Läufe liefen zugleich")
+            self.assertIn("Testplatz 3/3 (_zug.d", log)
+        finally:
+            for fd in held:
+                fd.close()
+
 
 class Spur(Base):
     def test_ui_unit_merges_in_its_own_lane_despite_a_red_api(self):
@@ -604,6 +648,19 @@ class Spur(Base):
         self.assertNotEqual(ui[0], f"acme-ui@{ui_main0}")
         with open(os.path.join(self.w.herd, "herd-merge.log")) as f:
             self.assertEqual(len(f.readlines()), 2)   # zwei Spuren, zwei herd-merge-Läufe
+
+    def test_ui_stacked_on_api_in_the_train_rides_with_its_base(self):
+        self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
+        self.mk("u", {"acme-ui": {"u.tsx": "u\n"}}, header={"stacked_on": "a"})
+        rc, out, err = self.zug()
+        log = self.log()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.phase("a"), "merged", log)
+        self.assertEqual(self.phase("u"), "merged", log)
+        self.assertIn("u ist auf a gestapelt: fährt mit a als Paket", log)
+        self.assertNotIn("Spur schnell", log)
+        with open(os.path.join(self.w.herd, "herd-merge.log")) as f:
+            self.assertEqual(len(f.readlines()), 1)
 
 
 class Konfig(Base):
@@ -660,8 +717,10 @@ class Schatten(Base):
             sha = self.w.sh(probe, "git", "rev-parse", "HEAD")
             self.mk("a", {"acme-api": {"tests/a.t": "ok\n"}})
             before = he.read(self.w.herd)
+            refs = self.w.sh(src, "git", "for-each-ref")
+            seen = os.path.join(self.w.tmp, "triage-pwd")
             rc, out, err = self.zug("--check-only", "--baum-suffix", "_schatten", "--probe", f"rotfall=acme-api@{sha}",
-                                    go=None)
+                                    go=None, cfg={"triage_cmd": f"pwd > {seen}; ls tests >> {seen}"})
             self.assertEqual(rc, 0, out + err)
             with open(os.path.join(self.w.herd, "herd-zug_schatten.log")) as f:
                 log = f.read()
@@ -676,6 +735,18 @@ class Schatten(Base):
             self.assertFalse(os.path.exists(os.path.join(root, "_zug")))
             self.assertEqual(he.read(self.w.herd), before)
             self.assertEqual(self.w.calls(["pr", "merge"]), [])
+            # eigener Klon: keine Refs im Live-Klon geholt, die Schattenbäume hängen nicht an ihm
+            self.assertEqual(self.w.sh(src, "git", "for-each-ref"), refs)
+            common = self.w.sh(os.path.join(root, "_zug_schatten"), "git", "rev-parse", "--path-format=absolute",
+                               "--git-common-dir")
+            self.assertNotEqual(os.path.realpath(common), os.path.realpath(os.path.join(src, ".git")))
+            self.assertNotIn("_zug_schatten", self.w.sh(src, "git", "worktree", "list"))
+            # die Triage las im geprüften Stand (mit der Probe), nicht im Live-Checkout, und räumte auf
+            with open(seen) as f:
+                lines = f.read().split()
+            self.assertTrue(lines[0].startswith(os.path.join(root, "_zug_schatten.triage")), lines)
+            self.assertIn("probe.t", lines)
+            self.assertFalse([d for d in os.listdir(root) if "triage" in d])
         finally:
             held.close()
 
