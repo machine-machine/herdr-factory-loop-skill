@@ -2629,6 +2629,7 @@ def selftest():
     g = globals()
     detail_before = g["DETAIL"]
     g["DETAIL"] = True  # most checks read the detailed rows; the simple view has its own check below
+    os.environ.pop("HERD_BOARD_COMPACT", None)  # board.env may force compact; the checks expect the adaptive default
     strip = lambda ls: [ANSI.sub("", l) for l in ls]
     fails = []
 
