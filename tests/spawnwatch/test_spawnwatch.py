@@ -453,6 +453,60 @@ class SpawnTest(Base):
         uuid.UUID(ev["session_id"], version=4)
         self.assertIn("neu_als=claude", ev["note"])
 
+    def opencode_env(self):
+        oc = os.path.join(self.root, "opencode")
+        wr(oc, "#!/bin/sh\nexit 0\n")
+        os.chmod(oc, 0o755)
+        models, rules = os.path.join(self.root, "oc-models"), os.path.join(self.root, "oc-rules")
+        wr(models, "gpt-6.3-astra\n")
+        wr(rules, "Regeln für {{SLICE}}: {{MELDUNG}}\n")
+        os.makedirs(os.path.join(self.home, ".local", "share", "opencode"))
+        wr(os.path.join(self.home, ".local", "share", "opencode", "auth.json"), json.dumps({"openai": {"type": "oauth"}}))
+        self.env.update(PATH=self.root + os.pathsep + self.env["PATH"], HERD_OPENCODE_MODELS=models,
+                        HERD_OPENCODE_RULES=rules, HERD_CODEX_SID_WAIT="5",
+                        HERD_OPENCODE_STATE=os.path.join(self.root, "ocstate"),
+                        HERD_OPENAI_LIMIT=os.path.join(self.root, "openai-limit"))
+
+    def test_restack_starts_new_astra_session_and_the_next_round_resumes_the_worker(self):
+        # the merge train: conflict with main -> fix_queued with prio 0 and restack, straight from review_ok
+        self.opencode_env()
+        self.slice("rs")
+        sid = str(uuid.uuid4())
+        self.phase("rs", "working", pane="w1:p9", session_id=sid)
+        self.phase("rs", "accepted", "review_running", "review_ok")
+        he.append(self.herd, "rs", "fix_queued", by="merge", befunde_file="rs.befunde-zug-1.md", prio=0, restack=True)
+        r = self.spawn("rs", "--resume", "--no-limits", env={"HERD_SPAWN_BY": "watch"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = self.runs()[0][3]
+        self.assertIn("opencode --standalone --auto --prompt", line)
+        self.assertNotIn("claude", line.split("opencode", 1)[0].split(";")[-1])
+        prompt = rd(os.path.join(self.herd, "rs.opencode-prompt.md"))
+        self.assertIn("started only for a restack", prompt)
+        self.assertIn(os.path.join(self.herd, "rs.befunde-zug-1.md"), prompt)
+        self.assertIn("Regeln für rs", prompt)
+        ev = he.last(self.herd, "rs")
+        self.assertEqual((ev["phase"], ev["agent"], ev["model"], ev["effort"]),
+                         ("working", "opencode", "gpt-6.3-astra", "medium"))
+        self.assertIn("restack", ev["note"])
+        # the next review round resumes the worker's own Claude session, not the astra one
+        self.phase("rs", "accepted", "review_running", "review_befund")
+        self.phase("rs", "fix_queued", befunde_file="rs.befunde-2.md")
+        r = self.spawn("rs", "--resume", "--no-limits")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"claude --resume {sid}", self.runs()[-1][3])
+
+    def test_restack_at_the_openai_limit_resumes_the_worker(self):
+        self.opencode_env()
+        wr(self.env["HERD_OPENAI_LIMIT"], "")
+        self.slice("rl")
+        sid = str(uuid.uuid4())
+        self.phase("rl", "working", pane="w1:p9", session_id=sid)
+        self.phase("rl", "accepted", "review_running", "review_ok")
+        he.append(self.herd, "rl", "fix_queued", by="merge", befunde_file="rl.befunde.md", prio=0, restack=True)
+        r = self.spawn("rl", "--resume", "--no-limits")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"claude --resume {sid}", self.runs()[0][3])
+
     def test_plain_fix_queued_of_opencode_slice_still_resumes_opencode(self):
         self.slice("oc2", "agent: opencode\nmodel: gpt-6.3-astra")
         self.phase("oc2", "working", pane="w1:p9", session_id="ses_x", agent="opencode")
@@ -578,6 +632,39 @@ class WatchTest(Base):
         self.assertEqual((bb["phase"], bb["session_id"], bb["by"]), ("working", sid, "watch"))
         self.tick()
         self.assertEqual(he.last(self.herd, "aa")["phase"], "working")
+
+    def test_restack_prio0_starts_despite_load_but_keeps_slots_and_memory(self):
+        rec = os.path.join(self.root, "spawn.args")
+        fake = os.path.join(self.root, "spawn.sh")
+        wr(fake, f'#!/bin/sh\necho "$@" >> {rec}\n')
+        os.chmod(fake, 0o755)
+        env = {"HERD_SPAWN_CMD": fake}
+        self.slice("aa")
+        self.phase("aa", "queued", pos=1)
+        self.slice("old")
+        self.phase("old", "working", pane="w1:p8", session_id=str(uuid.uuid4()))
+        self.phase("old", "accepted", "review_running", "review_befund")
+        self.phase("old", "fix_queued", befunde_file="old.befunde.md")
+        self.slice("bb")
+        self.phase("bb", "working", pane="w1:p9", session_id=str(uuid.uuid4()))
+        self.phase("bb", "accepted", "review_running", "review_ok")
+        he.append(self.herd, "bb", "fix_queued", by="merge", befunde_file="bb.befunde.md", prio=0, restack=True)
+        self.set_machine(16000, 50.0)   # load far over HERD_MAX_LOAD=10
+        out = self.tick(env)
+        self.assertIn("STARTED bb (fix_queued, resume)", out)
+        self.assertEqual(rd(rec).split(), [self.herd, "bb", "--resume", "--no-limits"])
+        # the others still wait for the load
+        os.remove(rec)
+        out = self.tick(dict(env, HERD_MAX_SLOTS="0"))
+        self.assertNotIn("STARTED", out)
+        self.assertIn("all 0 slots used", rd(os.path.join(self.herd, "watch.log")))
+        self.set_machine(1000, 50.0)    # memory still counts for prio 0
+        out = self.tick(env)
+        self.assertNotIn("STARTED", out)
+        self.assertFalse(os.path.exists(rec))
+        self.set_machine(16000, 1.0)
+        out = self.tick(env)
+        self.assertIn("STARTED bb", out)   # prio 0 before the older fix_queued and the queue
 
     def test_queue_order_by_pos(self):
         for s, pos in (("cc", 2), ("dd", 1)):

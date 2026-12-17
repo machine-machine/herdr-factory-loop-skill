@@ -69,6 +69,12 @@
 # herdr (agent_session) or the newest `opencode session list` entry for the worktree; --resume runs
 # `opencode --session <id>` (or `--continue` in the worktree when none was recorded). HERD_REPORT_PANE and
 # HERD_CODEX_SID_WAIT apply as for Codex.
+#
+# Restack: when the slice's last event is `fix_queued` with `restack: true` (the merge train found a conflict with
+# main), even --resume starts a NEW opencode session ($HERD_RESTACK_MODEL, default gpt-6.3-astra, effort medium, under
+# the opencode rules above) in the same worktrees that merges main into the branch. The worker's own session stays for
+# later rounds: a resume continues the newest working event of the slice's own agent. While the OpenAI limit file
+# exists, a restack resumes the worker instead.
 set -euo pipefail
 
 here=$(dirname "$(realpath "$0")")
@@ -121,7 +127,15 @@ if neu:
 # Schalter: Datei $HERD_OPENAI_LIMIT (Standard ~/.config/herd/openai-limit) existiert. Fortsetzungen bleiben beim Agenten,
 # der die Sitzung hat (eine opencode-Sitzung lässt sich nicht in Claude fortsetzen).
 limit_flag = os.environ.get("HERD_OPENAI_LIMIT") or os.path.expanduser("~/.config/herd/openai-limit")
-if agent in ("codex", "opencode") and not resume and os.path.exists(limit_flag):
+# 16.12.: Konflikt mit main (Merge-Zug, fix_queued mit restack) ist mechanisch: astra bringt den Zweig auf main, in einer
+# neuen Sitzung im selben Worktree. Am OpenAI-Limit setzt stattdessen der Worker selbst fort.
+restack = bool(cur) and cur["phase"] == "fix_queued" and cur.get("restack") is True and not neu \
+    and not os.path.exists(limit_flag)
+if restack:
+    resume = False
+    agent = "opencode"
+    hdr = {**hdr, "model": os.environ.get("HERD_RESTACK_MODEL") or "gpt-6.3-astra", "effort": "medium"}
+if agent in ("codex", "opencode") and not resume and not restack and os.path.exists(limit_flag):
     agent, hdr = "claude", {**hdr, "model": "claude-sonnet-5-5", "effort": "medium"}
 if agent == "codex":
     out = {"agent": agent, "model": hdr.get("model") or "gpt-6.1-sol", "effort": hdr.get("effort") or "medium",
@@ -135,13 +149,15 @@ try:
 except ValueError as e:
     out["error"] = str(e)
 out["neu"] = neu
+out["restack"] = restack
 out["phase"] = cur["phase"] if cur else ""
 out["allowed"] = "working" in he.TRANSITIONS.get(cur["phase"] if cur else None, set())
 out["befunde_file"] = cur.get("befunde_file", "") if cur else ""
-# the newest working event carries the session to continue and the pane it last ran in
+# the newest working event of this agent carries the session to continue and the pane it last ran in (a restack or
+# neu_als session of another agent in between is not the worker's session)
 last_work = None
 for ev in he.read(herd):
-    if ev["slice"] == s and ev["phase"] == "working":
+    if ev["slice"] == s and ev["phase"] == "working" and (ev.get("agent") or "claude") == agent:
         last_work = ev
 out["session_id"] = (last_work or {}).get("session_id", "")
 out["last_pane"] = (last_work or {}).get("pane", "")
@@ -156,6 +172,8 @@ sid_old=$(jq -r .session_id <<<"$meta"); last_pane=$(jq -r .last_pane <<<"$meta"
 agent=$(jq -r .agent <<<"$meta")
 neu=$(jq -r '.neu // false' <<<"$meta")
 [ "$neu" = true ] && resume=0   # neu_als=claude: new Claude session in the same worktree, never a resume
+restack=$(jq -r '.restack // false' <<<"$meta")
+[ "$restack" = true ] && resume=0   # restack: new opencode session in the same worktree
 model_re='^[][A-Za-z0-9._:@-]+$'   # e.g. claude-opus-5-5, claude-opus-5-5[1m]
 [[ $model =~ $model_re ]] || die "bad model '$model' in $slice.task.md"
 case $agent in
@@ -243,7 +261,10 @@ else
   prompt="You are worker $slice of herd $name."
   [ -n "$rules" ] && prompt="$prompt Read $rules first, then your task $task, and work through it." \
                   || prompt="$prompt Read your task $task and work through it."
-  if [ "$neu" = true ]; then
+  if [ "$restack" = true ]; then
+    [ -n "$befunde" ] && case $befunde in /*) ;; *) befunde="$herd/$befunde" ;; esac
+    prompt="You are worker $slice of herd $name, started only for a restack: the merge train found that the branch conflicts with main${befunde:+ (details: $befunde)}. The task $task is already built and reviewed — do not redo or extend it. In your worktrees ($(IFS=' '; echo "${wts[*]}")): git fetch origin main, merge origin/main into your branch (no rebase, no force push), resolve the conflicts so that both sides keep working, run the tests of the files you touched, push, then add a section 'Restack' to $herd/$slice.out.md (conflicting files, how resolved, test counts) and report as the rules say. Change nothing else."
+  elif [ "$neu" = true ]; then
     [ -n "$befunde" ] && case $befunde in /*) ;; *) befunde="$herd/$befunde" ;; esac
     prompt="$prompt Another agent worked on this slice before you and stopped at its usage limit: continue from the state in your worktrees ($(IFS=' '; echo "${wts[*]}")) — keep its commits, branch and PR.${befunde:+ Read $befunde first.}"
   elif [ "$phase" = fix_queued ] && [ -n "$befunde" ]; then
@@ -418,6 +439,7 @@ fi
 note="started"; [ "$resume" = 1 ] && note="resumed session ($mode)"
 [ "$phase" = fix_queued ] && note="$note, fix round"
 [ "$neu" = true ] && note="$note, new Claude session after OpenAI limit (neu_als=claude)"
+[ "$restack" = true ] && note="$note, restack: new $agent session ($model)"
 if [ "$agent" != claude ] && [ "$mode" != prompt ]; then
   # Codex and opencode pick their own session id: herdr learns it from their herdr hook/plugin; for Codex else the
   # newest rollout file in ~/.codex/sessions whose session_meta names this worktree and that started after this call

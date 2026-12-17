@@ -29,7 +29,7 @@ Extra fields by phase:
 | `review_running` | ultracode review loop started | `run_id`, `round` |
 | `review_ok` | loop clean for these heads | `prs` (`repo#n@sha40`), `main` (`repo@sha40` per repo), `run_id`, `lows` (list) |
 | `review_befund` | loop found medium/high | `prs`, `run_id`, `befunde_file` |
-| `fix_queued` | back to the worker, top of the queue | `befunde_file` |
+| `fix_queued` | back to the worker, top of the queue | `befunde_file`; from the merge train after a conflict with main also `prio` (0) and `restack` (true) |
 | `merged` | squash-merged on the human's go | `prs` (`repo#n@merge_sha7`), `go` (verbatim words of the go, ≤ 120 chars) |
 | `parked` | intentionally stopped | `reason` |
 
@@ -99,8 +99,10 @@ All in `scripts/`, linked by `install.sh` into `~/.local/bin` without the extens
   `befunde_file`. Pane placement unchanged (tab `herd` — `herde` before 3.0 —, split the tallest pane, right when < 24 rows).
 - `herd-limits` — single budget for workers AND review agents: env/`<herd>/limits.env`
   `HERD_MAX_SLOTS` (default 6), `HERD_MIN_FREE_MB` (default 8000), `HERD_MAX_LOAD` (default = cores×2.5).
-  Exit 0 = slot free; prints `slots used/max, free MB, load`.
-- `herd-watch <herd>` — long-running (does not exit per event): starts `fix_queued` before `queued`,
+  Exit 0 = slot free; prints `slots used/max, free MB, load`. `--ignore-load` drops only the load limit.
+- `herd-watch <herd>` — long-running (does not exit per event): starts a `fix_queued` with `prio` 0 first and
+  without the load limit (slots and memory still apply; herd-spawn then opens a new opencode/astra session for the
+  restack, docs/herd-zug.md), then `fix_queued` before `queued`,
   respects `stacked_on` (base at least `accepted`), keeps a slice queued when its start fails
   (logs the error, retries next tick), recognises herdr `done`, finds the `herd` tab by label (no
   hard-coded tab id), wakes the orchestrator on reported/blocked/gone via `HERD_ORCH_INBOX` or,
