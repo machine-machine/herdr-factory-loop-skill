@@ -82,7 +82,7 @@ Header adds `Plätze n/m (k Review)`. (Until 26.10.2026 there was a separate „
 `du: n` counter; dropped on the operator's request — the merge word lives in the Ready-to-merge row.) Each slice row ends dim with model·effort (`O·hi`,
 `F·hi`, `S·md`). Meaning is carried by the icon, colour only reinforces it. Never truncate with „…“;
 never silently cap — overflow says `+N weitere`. Existing behaviour kept: subagents (◆ magenta),
-adaptive height, `--selftest`, `NO_COLOR`, `HERD_BOARD_LANG`, `HERD_BOARD_ORG`, `HERD_BOARD_REPOS`.
+adaptive height, `--selftest`, `NO_COLOR`, `HERD_BOARD_LANG`, `HERD_BOARD_ORG`, `HERD_BOARD_REPOS`, `HERD_BOARD_COMPACT` (Ready/Merged today always compact).
 
 ## 4. Scripts
 

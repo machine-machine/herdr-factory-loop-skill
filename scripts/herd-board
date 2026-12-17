@@ -57,6 +57,8 @@ Environment:
   HERD_BOARD_ORG    GitHub owner(s), comma-separated, for bare repo names and the "merged today" search
                     (unset: no search; gh resolves repos from the slice's worktree)
   HERD_BOARD_REPOS  short names used in refs, e.g. "api=my-api,ui=my-ui,ma=other-owner/agent"
+  HERD_BOARD_COMPACT 1 = Ready and Merged today always compact (one line per slice, counts per repo);
+                    default: compact only when the panel runs out of height
   HERD_BOARD_DISK   path whose free space the header shows (default: the first herd dir, else the cwd)
   HERD_BOARD_ASK    JSON whose "offen" list is what waits on the user (default /workspace/.m2herd/beim-nutzer.json)
   HERD_BOARD_REGISTER  decisions register with open_questions[].gruppe in dev | infra | fachteam
@@ -2455,7 +2457,8 @@ def render(anchor, given):
     work_shown = len(rows) if len(rows) <= free else max(0, free - 1)
     qmin = min(len(lanes["queue"]), 3)
     qneed = sum(len(b) for b in blocks["queue"][:qmin]) + (1 if len(lanes["queue"]) > qmin else 0)
-    tight = work_shown < min(len(rows), 3) or (blocks["queue"] and limit["queue"] - 1 < qneed) or \
+    # 17.12.: HERD_BOARD_COMPACT=1 (board.env) zeigt Merge-bereit und Heute gemergt immer kompakt, nicht nur bei Platznot.
+    tight = os.environ.get("HERD_BOARD_COMPACT") == "1" or work_shown < min(len(rows), 3) or (blocks["queue"] and limit["queue"] - 1 < qneed) or \
         (blocks["ready"] and sum(len(b) for b in blocks["ready"]) > limit["ready"] - 1)
     if tight:
         # Reserve one heading per worker and the first three queue entries before spending height on Ready.
