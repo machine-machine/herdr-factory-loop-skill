@@ -1154,7 +1154,7 @@ def triage(zug, b, units, items, tree, run_id):
                     f"Rote Tests: {' '.join(sorted(items))}\n\n{text}\n")
         shutil.rmtree(work, ignore_errors=True)
         zug.say(f"   Triage {b.repo} fertig nach {dauer(t0)}{'' if rc == 0 else f' (Exit {rc})'}: {out_path}")
-        wecken(zug, f"Triage zu neuem Rot in {b.repo} ({run_id}): {out_path}", art="Triage")
+        wecken(zug, f"zu neuem Rot in {b.repo} ({run_id}): {out_path}", art="Triage")
 
     t = threading.Thread(target=lauf, name=f"triage-{run_id}", daemon=True)
     t.start()
